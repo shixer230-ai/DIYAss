@@ -41,7 +41,7 @@ class _HomeShellState extends State<HomeShell> {
     final pages = [
       ListPlanPage(isActive: _index == 0),
       AnalysisPage(isActive: _index == 1),
-      const CatalogPage(),
+      CatalogPage(onOpenPlanTab: _openPlanTab),
       ProfilePage(onOpenPlanTab: _openPlanTab),
     ];
     return Scaffold(

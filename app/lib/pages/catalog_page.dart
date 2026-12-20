@@ -17,7 +17,10 @@ import 'user_spec_form_page.dart';
 /// 硬件库：顶部关键词搜索；按品类分 Tab，左右滑动切换；首个 Tab 是「我的添加」
 /// 预置型号在各品类内按品牌分组展示（主流品牌 + 其它）
 class CatalogPage extends StatefulWidget {
-  const CatalogPage({super.key});
+  const CatalogPage({super.key, this.onOpenPlanTab});
+
+  /// 从云方案详情复制到「我的方案」后，点击「去编辑」切到整机方案的回调
+  final VoidCallback? onOpenPlanTab;
 
   @override
   State<CatalogPage> createState() => _CatalogPageState();
@@ -32,9 +35,11 @@ class _CatalogPageState extends State<CatalogPage>
   bool _cloudSynced = false;
   String _query = '';
 
-  // 云方案本地搜索关键字
+  // 云方案本地搜索关键字、预算筛选与排序方式
   final _cloudSearchController = TextEditingController();
   String _cloudQuery = '';
+  CloudPlanBudgetFilter _cloudBudget = CloudPlanBudgetFilter.all;
+  CloudPlanSort _cloudSort = CloudPlanSort.mostLiked;
 
   // 公开的云方案列表（用户上传到「云方案」栏目）
   List<CloudPlan> _cloudPlans = [];
@@ -159,7 +164,12 @@ class _CatalogPageState extends State<CatalogPage>
   Future<void> _openCloudPlan(CloudPlan p) async {
     final deleted = await Navigator.push<bool>(
       context,
-      MaterialPageRoute(builder: (_) => CloudPlanDetailPage(plan: p)),
+      MaterialPageRoute(
+        builder: (_) => CloudPlanDetailPage(
+          plan: p,
+          onOpenPlanTab: widget.onOpenPlanTab,
+        ),
+      ),
     );
     if (deleted == true) _loadCloudPlans();
   }
@@ -291,7 +301,10 @@ class _CatalogPageState extends State<CatalogPage>
                     ? IconButton(
                         icon: const Icon(Icons.clear),
                         tooltip: '清空',
-                        onPressed: _cloudSearchController.clear,
+                        onPressed: () {
+                          _cloudSearchController.clear();
+                          setState(() => _cloudQuery = '');
+                        },
                       )
                     : null,
                 border: InputBorder.none,
@@ -303,6 +316,7 @@ class _CatalogPageState extends State<CatalogPage>
             ),
           ),
         ),
+        _cloudFilterBar(),
         Expanded(
           child: RefreshIndicator(
             onRefresh: _refreshCloudPlans,
@@ -313,10 +327,111 @@ class _CatalogPageState extends State<CatalogPage>
     );
   }
 
+  /// 云方案筛选栏：排序选择 + 预算区间胶囊（横向滚动，本地筛选）
+  Widget _cloudFilterBar() {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return SizedBox(
+      height: 44,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        children: [
+          PopupMenuButton<CloudPlanSort>(
+            initialValue: _cloudSort,
+            tooltip: '排序方式',
+            onSelected: (v) => setState(() => _cloudSort = v),
+            itemBuilder: (_) => [
+              for (final s in CloudPlanSort.values)
+                PopupMenuItem(value: s, child: Text(s.label)),
+            ],
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: scheme.primary.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: scheme.primary.withValues(alpha: 0.35),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.sort, size: 15, color: scheme.primary),
+                  const SizedBox(width: 4),
+                  Text(
+                    _cloudSort.label,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.primary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          for (final b in CloudPlanBudgetFilter.values) ...[
+            _budgetChip(b, scheme),
+            const SizedBox(width: 6),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _budgetChip(CloudPlanBudgetFilter filter, ColorScheme scheme) {
+    final selected = _cloudBudget == filter;
+    return InkWell(
+      borderRadius: BorderRadius.circular(999),
+      onTap: () => setState(() => _cloudBudget = filter),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected
+              ? scheme.primary.withValues(alpha: 0.16)
+              : scheme.surface.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: selected
+                ? scheme.primary.withValues(alpha: 0.45)
+                : scheme.outlineVariant.withValues(alpha: 0.5),
+          ),
+        ),
+        child: Text(
+          filter.label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: selected ? scheme.primary : scheme.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
+
+  bool get _hasCloudFilter =>
+      _cloudQuery.trim().isNotEmpty || _cloudBudget != CloudPlanBudgetFilter.all;
+
+  void _resetCloudFilters() {
+    _cloudSearchController.clear();
+    setState(() {
+      _cloudQuery = '';
+      _cloudBudget = CloudPlanBudgetFilter.all;
+    });
+  }
+
   /// 云方案列表主体：无数据 / 搜索无结果 / 正常列表三种状态，正常与无数据都支持下拉刷新
   Widget _cloudPlanBody(List<CloudPlan> others, List<CloudPlan> mine) {
     if (_cloudPlans.isEmpty) return _emptyCloudPlans();
     if (others.isEmpty && mine.isEmpty) {
+      final q = _cloudQuery.trim();
+      final hint = q.isNotEmpty
+          ? '没有找到「$q」且符合当前预算的云方案'
+          : '「${_cloudBudget.label}」预算区间暂时没有云方案';
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -327,7 +442,15 @@ class _CatalogPageState extends State<CatalogPage>
               color: Colors.grey,
             ),
             const SizedBox(height: 8),
-            Text('没有找到「${_cloudQuery.trim()}」相关的云方案'),
+            Text(hint),
+            if (_hasCloudFilter) ...[
+              const SizedBox(height: 12),
+              FilledButton(
+                onPressed: _resetCloudFilters,
+                style: capsuleButtonStyle(Theme.of(context), fullWidth: false),
+                child: const Text('清空筛选'),
+              ),
+            ],
           ],
         ),
       );
@@ -369,11 +492,17 @@ class _CatalogPageState extends State<CatalogPage>
     return _cloudPlans.where((p) => p.owner != uid).toList();
   }
 
-  /// 按本地关键字过滤云方案：命中方案名或任一配件的型号/品牌/品类即保留
+  /// 按本地关键字、预算档位过滤并排序云方案：命中方案名或任一配件的型号/品牌/品类即保留
   List<CloudPlan> _filterPlans(List<CloudPlan> source) {
     final q = _cloudQuery.trim().toLowerCase();
-    if (q.isEmpty) return source;
-    return source.where((p) => _cloudPlanMatches(p, q)).toList();
+    final matched = q.isEmpty
+        ? source
+        : source.where((p) => _cloudPlanMatches(p, q)).toList();
+    return filterAndSortCloudPlans(
+      matched,
+      budget: _cloudBudget,
+      sort: _cloudSort,
+    );
   }
 
   bool _cloudPlanMatches(CloudPlan p, String q) {

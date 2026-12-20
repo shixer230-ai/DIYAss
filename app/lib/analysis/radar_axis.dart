@@ -222,10 +222,14 @@ List<RadarAxis> computeCapabilityScores(BuildPlan plan, List<HardwareSpec> lib) 
   final weakest = [s, m, g].reduce((a, b) => a < b ? a : b);
   final overall = 0.5 * weighted + 0.5 * weakest;
 
-  // 视频创作 = 加权平均 50% + 最弱项 50%（多核与内存容量取短板），突出木桶效应
-  final videoWeighted = 0.55 * m + 0.25 * r + 0.2 * _clamp(g);
-  final videoWeakest = m < r ? m : r;
-  final videoScore = 0.5 * videoWeighted + 0.5 * videoWeakest;
+  // 视频创作：多核（45%）+ 显卡与显存（30%）+ 内存（25%），再结合 25% 短板（多核/内存取低）
+  // 内存按剪辑体感分段映射（8G=25 / 16G=55 / 32G=85 / 64G=100），避免被库内 96G 线性拉低
+  final rVideo = _videoRamScore(ramGb);
+  final vVideo = _videoVramScore(vram);
+  final gVideo = 0.7 * g + 0.3 * vVideo;
+  final videoWeighted = 0.45 * m + 0.30 * gVideo + 0.25 * rVideo;
+  final videoWeakest = m < rVideo ? m : rVideo;
+  final videoScore = 0.75 * videoWeighted + 0.25 * videoWeakest;
 
   RadarAxis cap(String label, double raw) {
     final score = raw.clamp(0.0, kMaxOverScore).toDouble();
@@ -364,6 +368,23 @@ double? _maxSpecNum(List<HardwareSpec> lib, String category, String label) {
     }
   }
   return best;
+}
+
+/// 视频创作内存容量映射（分段线性）：8G=25% / 16G=55% / 32G=85% / 64G=100%，64G 以上最高 110%
+/// 避免库内 96GB 超大套条把主流 16G/32G 线性压低
+double _videoRamScore(double? ramGb) {
+  if (ramGb == null || ramGb <= 0) return 0;
+  if (ramGb <= 8) return 0.25 * (ramGb / 8);
+  if (ramGb <= 16) return 0.25 + 0.30 * ((ramGb - 8) / 8);
+  if (ramGb <= 32) return 0.55 + 0.30 * ((ramGb - 16) / 16);
+  if (ramGb <= 64) return 0.85 + 0.15 * ((ramGb - 32) / 32);
+  return (1.0 + 0.10 * ((ramGb - 64) / 32)).clamp(1.0, 1.10).toDouble();
+}
+
+/// 视频创作显存容量映射：以 16GB 为 100% 基准，大显存（24GB/32GB）最高 115%
+double _videoVramScore(double? vramGb) {
+  if (vramGb == null || vramGb <= 0) return 0;
+  return (vramGb / 16.0).clamp(0.0, 1.15).toDouble();
 }
 
 double _ratio(double? v, double? max) {

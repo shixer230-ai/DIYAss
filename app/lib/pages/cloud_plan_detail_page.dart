@@ -2,28 +2,98 @@ import 'package:flutter/material.dart';
 
 import '../cloud/auth_service.dart';
 import '../cloud/cloud_sync.dart';
+import '../data/hardware_library.dart';
 import '../models/cloud_plan.dart';
+import '../storage/build_plan_store.dart';
 import '../theme/app_theme.dart';
 import '../utils/category_icons.dart';
 import '../utils/copy_model.dart';
 import 'build_plan_page.dart' show kBuildSlots;
+import 'radar_chart_page.dart';
 
-/// 云方案详情：展示方案名、日期、点赞数与完整配件清单；本人上传的可删除
+/// 云方案详情：展示方案名、日期、点赞数与完整配件清单；支持看雷达图与一键复制到我的方案；本人上传的可删除
 class CloudPlanDetailPage extends StatefulWidget {
-  const CloudPlanDetailPage({super.key, required this.plan});
+  const CloudPlanDetailPage({
+    super.key,
+    required this.plan,
+    this.onOpenPlanTab,
+  });
 
   final CloudPlan plan;
+
+  /// 复制到我的方案后，用户点击「去看看」时切到整机方案页的回调
+  final VoidCallback? onOpenPlanTab;
 
   @override
   State<CloudPlanDetailPage> createState() => _CloudPlanDetailPageState();
 }
 
 class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
+  final _planStore = BuildPlanStore();
   bool _deleting = false;
+  bool _copying = false;
+  bool _openingRadar = false;
 
   bool get _isOwner =>
       AuthService.instance.uid != null &&
       AuthService.instance.uid == widget.plan.owner;
+
+  /// 用当前硬件库直接打开这套云方案的六维雷达图（无需先复制）
+  Future<void> _openRadar() async {
+    if (_openingRadar) return;
+    setState(() => _openingRadar = true);
+    try {
+      final lib = await loadHardwareLibrary();
+      if (!mounted) return;
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => RadarChartPage(plan: widget.plan.plan, library: lib),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _openingRadar = false);
+    }
+  }
+
+  /// 一键把云方案复制成自己的本地整机方案（价格标为参考价，方便后续改为实付价）
+  Future<void> _copyToMyPlans() async {
+    if (_copying) return;
+    setState(() => _copying = true);
+    try {
+      final existing = await _planStore.loadAll();
+      final cloned = cloneCloudPlanToLocal(
+        widget.plan,
+        existingNames: existing.map((e) => e.name),
+      );
+      final updated = [cloned, ...existing];
+      await _planStore.saveAll(updated);
+      await _planStore.saveCurrentId(cloned.id);
+      if (!mounted) return;
+      final onOpen = widget.onOpenPlanTab;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已复制「${cloned.name}」到我的方案（价格已标为参考价）'),
+          action: onOpen == null
+              ? null
+              : SnackBarAction(
+                  label: '去编辑',
+                  onPressed: () {
+                    Navigator.pop(context);
+                    onOpen();
+                  },
+                ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('复制失败：${e.toString().replaceFirst('Exception: ', '')}')),
+      );
+    } finally {
+      if (mounted) setState(() => _copying = false);
+    }
+  }
 
   Future<void> _delete() async {
     final plan = widget.plan;
@@ -101,6 +171,28 @@ class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
                 style: theme.textTheme.headlineSmall?.copyWith(
                   fontWeight: FontWeight.bold,
                   color: theme.colorScheme.primary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _copying ? null : _copyToMyPlans,
+                  style: capsuleButtonStyle(theme),
+                  icon: const Icon(Icons.copy_all_outlined, size: 18),
+                  label: Text(_copying ? '复制中...' : '复制到我的方案'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _openingRadar ? null : _openRadar,
+                  style: capsuleOutlinedButtonStyle(theme),
+                  icon: const Icon(Icons.radar, size: 18),
+                  label: const Text('看雷达图'),
                 ),
               ),
             ],

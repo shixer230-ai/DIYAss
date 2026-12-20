@@ -346,7 +346,7 @@ class _RadarChartPageState extends State<RadarChartPage>
             _explainLine(theme, '输入', '基于 CPU 单核/多核、显卡跑分/显存、内存容量'),
             _explainLine(theme, '3A 游戏', '显卡与多核短板打底：较弱一方占 70%、较强一方占 30%，CPU 太弱会拖累显卡'),
             _explainLine(theme, '网游', '75% 单核 + 15% 多核 + 10% 显卡'),
-            _explainLine(theme, '视频创作', '加权平均（55% 多核 + 25% 内存 + 20% 显卡）与多核/内存最弱项各占 50%，短板拖累更明显'),
+            _explainLine(theme, '视频创作', '75% 加权（45% 多核 + 30% 显卡与显存 + 25% 内存）+ 25% 多核/内存短板；内存按剪辑体感映射（16G 约 55 分、32G 约 85 分、64G 满分），显存以 16G 为基准'),
             _explainLine(theme, '综合性能', '加权平均（25% 单核 + 25% 多核 + 40% 显卡 + 10% 内存）与最弱项各占 50%'),
             _explainLine(theme, 'AI 创作', '45% 显卡 + 35% 显存 + 20% 内存容量，主要吃显卡显存，CPU 影响小'),
             _explainLine(theme, '稳定性', '70% 兼容性等级 + 30% 功耗，兼容性按严格档映射（基础合格仅 45 分）、功耗满分 150W / 1000W 记 0 分'),
