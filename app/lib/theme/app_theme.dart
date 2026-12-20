@@ -1,15 +1,95 @@
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_bottom_navbar_plus/liquid_glass_bottom_navbar_plus.dart';
 
 /// 预设主题色（用户可在「我的」页一键切换）
 const Color kDefaultSeed = Color(0xFFEC4899);
 
-/// 卡片圆角半径：各页卡片共用，增大到与底部胶囊导航栏（kNavBarRadius）一致
-const double kCardRadius = 34;
+/// 面板圆角，卡片 弹窗 菜单 底部弹层共用
+const double kCardRadius = 28;
 
-/// 底部导航外层胶囊的圆角：NavigationBar 高 68，取半高即胶囊形
+/// 面板内部元素圆角，按同心原则取 面板圆角 - 内边距 12
+const double kInnerRadius = 16;
+
+/// 胶囊圆角，按钮 输入框 分段控件 标签共用
+const double kPillRadius = 999;
+
+/// 底部导航外层胶囊的圆角，NavigationBar 高 68 取半高
 const double kNavBarRadius = 34;
+
+/// 语义色，深浅色各一套，避免页面里写死固定色
+@immutable
+class AppColors extends ThemeExtension<AppColors> {
+  const AppColors({
+    required this.warning,
+    required this.success,
+    required this.danger,
+    required this.bonus,
+    required this.like,
+  });
+
+  final Color warning;
+  final Color success;
+  final Color danger;
+  final Color bonus;
+  final Color like;
+
+  static const light = AppColors(
+    warning: Color(0xFFB45309),
+    success: Color(0xFF15803D),
+    danger: Color(0xFFDC2626),
+    bonus: Color(0xFFD99A00),
+    like: Color(0xFFE11D48),
+  );
+
+  static const dark = AppColors(
+    warning: Color(0xFFFBBF24),
+    success: Color(0xFF4ADE80),
+    danger: Color(0xFFF87171),
+    bonus: Color(0xFFFFC53D),
+    like: Color(0xFFFB7185),
+  );
+
+  @override
+  AppColors copyWith({
+    Color? warning,
+    Color? success,
+    Color? danger,
+    Color? bonus,
+    Color? like,
+  }) =>
+      AppColors(
+        warning: warning ?? this.warning,
+        success: success ?? this.success,
+        danger: danger ?? this.danger,
+        bonus: bonus ?? this.bonus,
+        like: like ?? this.like,
+      );
+
+  @override
+  AppColors lerp(AppColors? other, double t) {
+    if (other == null) return this;
+    return AppColors(
+      warning: Color.lerp(warning, other.warning, t)!,
+      success: Color.lerp(success, other.success, t)!,
+      danger: Color.lerp(danger, other.danger, t)!,
+      bonus: Color.lerp(bonus, other.bonus, t)!,
+      like: Color.lerp(like, other.like, t)!,
+    );
+  }
+}
+
+extension AppColorsX on BuildContext {
+  AppColors get appColors {
+    final theme = Theme.of(this);
+    return theme.extension<AppColors>() ??
+        (theme.brightness == Brightness.dark ? AppColors.dark : AppColors.light);
+  }
+
+  /// 次要文字色，替代 Colors.grey，在半透明玻璃上对比度更稳
+  Color get mutedText => Theme.of(this).colorScheme.onSurfaceVariant;
+}
 
 /// 底部导航悬浮在内容上方时，内容底部需预留的高度：
 /// 导航高 68 + 上边距 8 + 下边距 12 = 88（系统底部安全区另算）
@@ -19,118 +99,351 @@ const double kNavOverlaySpace = 88;
 double bottomNavClearance(BuildContext context) =>
     kNavOverlaySpace + MediaQuery.paddingOf(context).bottom;
 
-/// 主操作按钮统一风格：胶囊圆角 + 半透明底色（透明圆角），
-/// 用于「加入我的清单」「保存到我的清单」等主要按钮，保证观感一致
+/// 主操作按钮，带主题色微晕的液态玻璃胶囊
 ButtonStyle capsuleButtonStyle(ThemeData theme, {bool fullWidth = true}) {
   final scheme = theme.colorScheme;
+  final isDark = theme.brightness == Brightness.dark;
+  final fill = Color.alphaBlend(
+    scheme.primary.withValues(alpha: isDark ? 0.22 : 0.14),
+    scheme.surface.withValues(alpha: isDark ? 0.58 : 0.72),
+  );
   return FilledButton.styleFrom(
-    // 列表/底栏里的主按钮默认占满宽度；空状态等居中场景传 fullWidth: false，
-    // 让按钮按内容自适应宽度，避免被拉成一条过长的「条」
     minimumSize: fullWidth ? const Size.fromHeight(48) : const Size(0, 48),
-    shape: RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(kCardRadius),
+    shape: StadiumBorder(
+      side: BorderSide(
+        color: scheme.primary.withValues(alpha: isDark ? 0.36 : 0.26),
+        width: 0.75,
+      ),
     ),
-    backgroundColor: scheme.surface.withValues(alpha: 0.5),
+    backgroundColor: fill,
     foregroundColor: scheme.primary,
     disabledBackgroundColor: scheme.surface.withValues(alpha: 0.3),
     disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.4),
+    textStyle: theme.textTheme.labelLarge?.copyWith(
+      fontWeight: FontWeight.w600,
+    ),
   );
 }
 
-/// 次级操作按钮统一风格：与主按钮同款胶囊圆角 + 半透明底色 + 细描边，
-/// 用于「加入我的添加」等次要按钮，观感与主按钮一致（玻璃描边版）
+/// 次级操作按钮，清透玻璃胶囊 + 细描边
 ButtonStyle capsuleOutlinedButtonStyle(ThemeData theme) {
   final scheme = theme.colorScheme;
+  final isDark = theme.brightness == Brightness.dark;
   return OutlinedButton.styleFrom(
     minimumSize: const Size.fromHeight(48),
-    shape: RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(kCardRadius),
+    shape: const StadiumBorder(),
+    side: BorderSide(
+      color: isDark
+          ? Colors.white.withValues(alpha: 0.16)
+          : scheme.outlineVariant.withValues(alpha: 0.55),
+      width: 0.75,
     ),
-    side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.6)),
-    backgroundColor: scheme.surface.withValues(alpha: 0.3),
+    backgroundColor: scheme.surface.withValues(alpha: isDark ? 0.38 : 0.52),
     foregroundColor: scheme.primary,
     disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.4),
+    textStyle: theme.textTheme.labelLarge?.copyWith(
+      fontWeight: FontWeight.w600,
+    ),
   );
 }
 
-/// 玻璃风格外壳：半透明渐变 + 细描边 + 顶部高光，模拟磨砂玻璃质感
-/// 不用 BackdropFilter（实时模糊在滚动时会闪烁），故改为「假玻璃」方案
+/// 统一液态玻璃容器：斜向半透明渐变 + 镜面细边 + 顶部柔光边缘
+/// 不用 BackdropFilter，实时模糊在滚动区域会闪烁
+class GlassSurface extends StatelessWidget {
+  const GlassSurface({
+    super.key,
+    required this.child,
+    this.radius = kCardRadius,
+    this.padding,
+  });
+
+  final Widget child;
+  final double radius;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final body = padding == null ? child : Padding(padding: padding!, child: child);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        boxShadow: isDark
+            ? null
+            : [
+                BoxShadow(
+                  color: scheme.shadow.withValues(alpha: 0.045),
+                  blurRadius: 18,
+                  offset: const Offset(0, 6),
+                ),
+              ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: Stack(
+          fit: StackFit.passthrough,
+          children: [
+            DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(radius),
+                border: Border.all(
+                  color: isDark
+                      ? Colors.white.withValues(alpha: 0.14)
+                      : Colors.white.withValues(alpha: 0.75),
+                  width: 0.75,
+                ),
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    scheme.surface.withValues(alpha: isDark ? 0.62 : 0.76),
+                    scheme.surface.withValues(alpha: isDark ? 0.44 : 0.54),
+                  ],
+                ),
+              ),
+              child: body,
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              top: 0,
+              height: 20,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.white.withValues(alpha: isDark ? 0.12 : 0.52),
+                        Colors.transparent,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 玻璃输入框 / 胶囊外壳，复用 GlassSurface
 class GlassField extends StatelessWidget {
   const GlassField({
     super.key,
     required this.child,
-    this.radius = kNavBarRadius,
+    this.radius = kPillRadius,
   });
 
   final Widget child;
   final double radius;
 
   @override
+  Widget build(BuildContext context) =>
+      GlassSurface(radius: radius, child: child);
+}
+
+/// 顶部浮层液态玻璃分段条（固定放在非滚动区，使用真实折射材质）
+class GlassSegmentedBar extends StatelessWidget {
+  const GlassSegmentedBar({
+    super.key,
+    required this.labels,
+    required this.selectedIndex,
+    required this.onSelected,
+    this.padding = const EdgeInsets.fromLTRB(12, 8, 12, 4),
+  });
+
+  final List<String> labels;
+  final int selectedIndex;
+  final ValueChanged<int> onSelected;
+  final EdgeInsetsGeometry padding;
+
+  @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
-      child: Stack(
-        fit: StackFit.passthrough,
-        children: [
-          DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(radius),
-              border: Border.all(
-                color: scheme.outlineVariant.withValues(alpha: 0.6),
-              ),
-              // 半透明玻璃底：从上到下略变淡，模拟玻璃厚度
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  scheme.surface.withValues(alpha: 0.6),
-                  scheme.surface.withValues(alpha: 0.42),
-                ],
-              ),
-            ),
-            child: child,
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final baseLabel = theme.textTheme.labelLarge ?? const TextStyle();
+    return Padding(
+      padding: padding,
+      child: GlassPressFeedback(
+        clipRadius: 24,
+        child: LiquidGlassBottomBar(
+          items: [for (final l in labels) LiquidGlassBarItem(label: l)],
+          selectedIndex: selectedIndex,
+          onDestinationSelected: onSelected,
+          height: 48,
+          margin: EdgeInsets.zero,
+          applyBottomInset: false,
+          theme: LiquidGlassBarTheme(
+            iconColor: scheme.onSurfaceVariant,
+            selectedIconColor: scheme.primary,
+            labelStyle: baseLabel.copyWith(fontWeight: FontWeight.w500),
+            selectedLabelStyle: baseLabel.copyWith(fontWeight: FontWeight.w600),
+            pillColor: scheme.primary.withValues(alpha: 0.14),
+            showLabels: true,
           ),
-          // 顶部一条细高光，模拟玻璃反光
-          Positioned(
-            left: 0,
-            right: 0,
-            top: 0,
-            height: radius / 2,
-            child: IgnorePointer(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.vertical(
-                    top: Radius.circular(radius),
-                  ),
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      scheme.onSurface.withValues(alpha: 0.06),
-                      Colors.transparent,
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
 }
 
-/// 玻璃风下拉框：展开菜单用表面色 + 胶囊圆角，替代原生下拉菜单的方角白底样式
-/// 用法与 DropdownButtonFormField 一致，仅多一层统一的菜单外观
-class GlassDropdown<T> extends StatelessWidget {
+/// 可展开的液态玻璃胶囊：收起时是紧凑全圆角胶囊，点击平滑展开内部内容
+class GlassExpandable extends StatefulWidget {
+  const GlassExpandable({
+    super.key,
+    required this.header,
+    required this.body,
+    this.initiallyExpanded = false,
+    this.expanded,
+    this.onExpansionChanged,
+    this.enabled = true,
+    this.framed = true,
+    this.leading,
+    this.helperText,
+  });
+
+  final Widget header;
+  final Widget body;
+  final bool initiallyExpanded;
+  final bool? expanded;
+  final ValueChanged<bool>? onExpansionChanged;
+  final bool enabled;
+  final bool framed;
+  final Widget? leading;
+  final String? helperText;
+
+  @override
+  State<GlassExpandable> createState() => _GlassExpandableState();
+}
+
+class _GlassExpandableState extends State<GlassExpandable> {
+  late bool _localExpanded = widget.initiallyExpanded;
+
+  bool get _isExpanded => widget.expanded ?? _localExpanded;
+
+  void _toggle() {
+    if (!widget.enabled) return;
+    final next = !_isExpanded;
+    if (widget.expanded == null) {
+      setState(() => _localExpanded = next);
+    }
+    widget.onExpansionChanged?.call(next);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final open = _isExpanded;
+    final hPad = widget.framed ? 16.0 : 0.0;
+
+    final inner = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(
+              widget.framed ? kCardRadius : kInnerRadius,
+            ),
+            onTap: widget.enabled ? _toggle : null,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 10),
+                child: Row(
+                  children: [
+                    if (widget.leading != null) ...[
+                      IconTheme(
+                        data: IconThemeData(
+                          size: 20,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        child: widget.leading!,
+                      ),
+                      const SizedBox(width: 10),
+                    ],
+                    Expanded(child: widget.header),
+                    if (widget.enabled) ...[
+                      const SizedBox(width: 8),
+                      AnimatedRotation(
+                        turns: open ? 0.5 : 0.0,
+                        duration: const Duration(milliseconds: 220),
+                        curve: Curves.easeOutCubic,
+                        child: Icon(
+                          Icons.keyboard_arrow_down_rounded,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        AnimatedSize(
+          duration: const Duration(milliseconds: 240),
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.topCenter,
+          child: open
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Divider(indent: hPad, endIndent: hPad),
+                    widget.body,
+                  ],
+                )
+              : const SizedBox.shrink(),
+        ),
+      ],
+    );
+
+    final main = widget.framed
+        ? GlassPressFeedback(
+            clipRadius: kCardRadius,
+            child: GlassSurface(radius: kCardRadius, child: inner),
+          )
+        : inner;
+
+    if (widget.helperText == null) return main;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        main,
+        Padding(
+          padding: EdgeInsets.only(left: widget.framed ? 16 : 0, top: 4),
+          child: Text(
+            widget.helperText!,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// 液态玻璃胶囊选择器：收起为单行胶囊，点击在原位平滑展开选项列表，选中后自动收起
+class GlassDropdown<T> extends StatefulWidget {
   const GlassDropdown({
     super.key,
     required this.initialValue,
     required this.items,
     this.onChanged,
     this.decoration,
-    this.menuMaxHeight = 360,
+    this.menuMaxHeight = 260,
+    this.framed = true,
   });
 
   final T initialValue;
@@ -138,31 +451,142 @@ class GlassDropdown<T> extends StatelessWidget {
   final ValueChanged<T?>? onChanged;
   final InputDecoration? decoration;
   final double menuMaxHeight;
+  final bool framed;
+
+  @override
+  State<GlassDropdown<T>> createState() => _GlassDropdownState<T>();
+}
+
+class _GlassDropdownState<T> extends State<GlassDropdown<T>> {
+  bool _open = false;
+
+  @override
+  void didUpdateWidget(covariant GlassDropdown<T> oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialValue != widget.initialValue && _open) {
+      _open = false;
+    }
+  }
+
+  void _select(T? value) {
+    setState(() => _open = false);
+    if (value != widget.initialValue) {
+      widget.onChanged?.call(value);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return DropdownButtonFormField<T>(
-      initialValue: initialValue,
-      items: items,
-      onChanged: onChanged,
-      isExpanded: true,
-      menuMaxHeight: menuMaxHeight,
-      dropdownColor: scheme.surface,
-      borderRadius: BorderRadius.circular(kCardRadius),
-      icon: Icon(
-        Icons.keyboard_arrow_down_rounded,
-        color: scheme.onSurfaceVariant,
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final enabled = widget.onChanged != null;
+    final label = widget.decoration?.labelText;
+
+    DropdownMenuItem<T>? current;
+    for (final item in widget.items) {
+      if (item.value == widget.initialValue) {
+        current = item;
+        break;
+      }
+    }
+    current ??= widget.items.isNotEmpty ? widget.items.first : null;
+
+    final hPad = widget.framed ? 16.0 : 4.0;
+    final valueStyle = theme.textTheme.titleSmall?.copyWith(
+      fontWeight: FontWeight.w600,
+      color: enabled ? scheme.onSurface : scheme.onSurfaceVariant,
+    );
+
+    final header = Row(
+      children: [
+        if (label != null && label.isNotEmpty) ...[
+          Text(
+            label,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(width: 10),
+        ],
+        Expanded(
+          child: DefaultTextStyle(
+            style: valueStyle ?? const TextStyle(),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            child: current?.child ?? const SizedBox.shrink(),
+          ),
+        ),
+      ],
+    );
+
+    final body = ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: widget.menuMaxHeight),
+      child: SingleChildScrollView(
+        physics: const BouncingScrollPhysics(),
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var i = 0; i < widget.items.length; i++) ...[
+              if (i > 0) Divider(indent: hPad, endIndent: hPad),
+              _optionRow(theme, widget.items[i], hPad),
+            ],
+          ],
+        ),
       ),
-      decoration: decoration,
+    );
+
+    return GlassExpandable(
+      expanded: _open,
+      onExpansionChanged: (v) => setState(() => _open = v),
+      enabled: enabled,
+      framed: widget.framed,
+      leading: widget.decoration?.prefixIcon,
+      helperText: widget.decoration?.helperText,
+      header: header,
+      body: body,
+    );
+  }
+
+  Widget _optionRow(ThemeData theme, DropdownMenuItem<T> item, double hPad) {
+    final scheme = theme.colorScheme;
+    final selected = item.value == widget.initialValue;
+    return Material(
+      type: MaterialType.transparency,
+      child: InkWell(
+        onTap: item.enabled ? () => _select(item.value) : null,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 44),
+          padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 10),
+          color: selected ? scheme.primary.withValues(alpha: 0.08) : null,
+          child: Row(
+            children: [
+              Expanded(
+                child: DefaultTextStyle(
+                  style: (theme.textTheme.bodyMedium ?? const TextStyle())
+                      .copyWith(
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+                    color: selected ? scheme.primary : scheme.onSurface,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  child: item.child,
+                ),
+              ),
+              if (selected) ...[
+                const SizedBox(width: 8),
+                Icon(Icons.check_rounded, size: 18, color: scheme.primary),
+              ],
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
 
-/// 液态玻璃栏 / 按钮的点按反馈：按下时整体略微缩小，并在手指处叠一个
-/// 跟随手指移动的径向高光（spotlight），松手后淡出。
-/// 用 Listener 检测按压与移动（不抢占子组件的点击/滑动手势），高光通过
-/// 叠加层 + 圆角裁剪，形状对齐玻璃胶囊本体（透明边距不受影响）
+/// 玻璃按压反馈，按下微缩并在手指处叠一个跟随高光
+/// 用 Listener 监听，不抢子组件的点击和滑动手势
 class GlassPressFeedback extends StatefulWidget {
   const GlassPressFeedback({
     super.key,
@@ -260,8 +684,7 @@ class _GlassPressFeedbackState extends State<GlassPressFeedback> {
   }
 }
 
-/// 跟随手指的径向高光画笔：以 [center] 为中心、[radius] 为半径的白色渐变，
-/// 用加色混合（plus）叠加到玻璃上，产生「被点亮」的效果
+/// 跟随手指的径向高光，用 plus 混合叠加
 class _SpotlightPainter extends CustomPainter {
   _SpotlightPainter({
     required this.center,
@@ -312,7 +735,6 @@ class SeedOption {
   final Color color;
 }
 
-/// 预设色卡：默认玫瑰粉 + 7 个常用色，贴合国内 app 的柔和配色
 const List<SeedOption> kSeedOptions = [
   SeedOption('玫瑰粉', Color(0xFFEC4899)),
   SeedOption('天空蓝', Color(0xFF3B82F6)),
@@ -326,15 +748,10 @@ const List<SeedOption> kSeedOptions = [
 
 const _cardRadius = BorderRadius.all(Radius.circular(kCardRadius));
 
-/// 输入框圆角：胶囊形（与全站胶囊风格一致，取值足够大保证两端全圆）
-const _inputRadius = BorderRadius.all(Radius.circular(999));
+const _inputRadius = BorderRadius.all(Radius.circular(kPillRadius));
 
-/// 淡入淡出转场（非对称）：
-/// - 入栈：新页淡入、旧页淡出（旧页连同底部液态玻璃导航一起淡出，不残留）；
-/// - 出栈：当前页淡出，下层旧页保持不透明（玻璃不会「淡入消失」）
-///
-/// 旧页用 secondaryAnimation 淡出，但反向（被重新露出）时用阈值曲线立即回到
-/// 不透明，从而兼顾「入栈玻璃一起淡出」和「返回时玻璃不闪现」
+/// 非对称淡入淡出转场
+/// 被重新露出的旧页用阈值曲线直接回到不透明，返回时玻璃导航不会闪现
 class FadePageTransitionsBuilder extends PageTransitionsBuilder {
   const FadePageTransitionsBuilder();
 
@@ -346,14 +763,11 @@ class FadePageTransitionsBuilder extends PageTransitionsBuilder {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
-    // 本页随自身 animation 淡入/淡出（入栈 0→1、出栈 1→0）
     final incoming = FadeTransition(
       opacity: CurvedAnimation(parent: animation, curve: Curves.easeInOut),
       child: child,
     );
 
-    // 被新页压住时（secondaryAnimation 0→1）淡出；被重新露出时（1→0）
-    // 用 Threshold(1.0) 让中间值直接归 0 → 完全不动，避免玻璃淡入闪现
     final outgoing = FadeTransition(
       opacity: Tween<double>(begin: 1.0, end: 0.0).animate(
         CurvedAnimation(
@@ -371,26 +785,27 @@ class FadePageTransitionsBuilder extends PageTransitionsBuilder {
 
 ThemeData buildLightTheme({
   Color seed = kDefaultSeed,
-  bool transparentBackground = false,
+  bool transparentBackground = true,
 }) {
   final scheme = ColorScheme.fromSeed(seedColor: seed);
   return _base(scheme, transparentBackground).copyWith(
     scaffoldBackgroundColor:
         transparentBackground ? Colors.transparent : const Color(0xFFFDF8FB),
-    // 卡片用纯白，和偏暖白的背景拉开层次
     colorScheme: scheme.copyWith(surface: Colors.white),
+    extensions: const [AppColors.light],
   );
 }
 
 ThemeData buildDarkTheme({
   Color seed = kDefaultSeed,
-  bool transparentBackground = false,
+  bool transparentBackground = true,
 }) {
   final scheme =
       ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.dark);
   return _base(scheme, transparentBackground).copyWith(
     scaffoldBackgroundColor:
         transparentBackground ? Colors.transparent : const Color(0xFF191216),
+    extensions: const [AppColors.dark],
   );
 }
 
@@ -403,6 +818,21 @@ ThemeData _base(ColorScheme scheme, bool transparentBackground) {
   return ThemeData(
     useMaterial3: true,
     colorScheme: scheme,
+    // 玻璃元素不用水波纹，按下只保留轻微高亮
+    splashFactory: NoSplash.splashFactory,
+    highlightColor: scheme.primary.withValues(alpha: 0.06),
+    dividerTheme: DividerThemeData(
+      thickness: 0.5,
+      space: 0.5,
+      color: scheme.outlineVariant.withValues(alpha: 0.45),
+    ),
+    listTileTheme: ListTileThemeData(
+      iconColor: scheme.onSurfaceVariant,
+      subtitleTextStyle: TextStyle(
+        fontSize: 13,
+        color: scheme.onSurfaceVariant,
+      ),
+    ),
     appBarTheme: AppBarTheme(
       backgroundColor: transparentBackground
           ? Colors.transparent
@@ -418,10 +848,19 @@ ThemeData _base(ColorScheme scheme, bool transparentBackground) {
       ),
     ),
     cardTheme: CardThemeData(
-      // 卡片半透明，和「分析项目」输入框一致（fillColor 0.5 透明度），让背景图透出
-      color: scheme.surface.withValues(alpha: 0.5),
+      color: scheme.surface.withValues(
+        alpha: scheme.brightness == Brightness.dark ? 0.52 : 0.7,
+      ),
       elevation: 0,
-      shape: const RoundedRectangleBorder(borderRadius: _cardRadius),
+      shape: RoundedRectangleBorder(
+        borderRadius: _cardRadius,
+        side: BorderSide(
+          color: scheme.brightness == Brightness.dark
+              ? Colors.white.withValues(alpha: 0.12)
+              : Colors.white.withValues(alpha: 0.72),
+          width: 0.75,
+        ),
+      ),
       clipBehavior: Clip.antiAlias,
     ),
     inputDecorationTheme: InputDecorationThemeData(
@@ -435,9 +874,7 @@ ThemeData _base(ColorScheme scheme, bool transparentBackground) {
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.all(Radius.circular(12)),
-        ),
+        shape: const StadiumBorder(),
         minimumSize: const Size(64, 48),
       ),
     ),
@@ -446,16 +883,18 @@ ThemeData _base(ColorScheme scheme, bool transparentBackground) {
       elevation: 0,
       height: 68,
       indicatorColor: scheme.primaryContainer,
-      // 选中指示器用圆形（内层小圆块）
       indicatorShape: const CircleBorder(),
     ),
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
-      // 与卡片 / 主按钮统一：胶囊圆角 + 半透明底色，「保存成功」等提示观感一致
-      backgroundColor: scheme.surface.withValues(alpha: 0.6),
+      elevation: 0,
+      backgroundColor: scheme.surface.withValues(alpha: 0.9),
       contentTextStyle: TextStyle(color: scheme.onSurface),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(Radius.circular(kCardRadius)),
+      shape: StadiumBorder(
+        side: BorderSide(
+          color: scheme.outlineVariant.withValues(alpha: 0.4),
+          width: 0.5,
+        ),
       ),
     ),
     dialogTheme: DialogThemeData(
@@ -463,7 +902,6 @@ ThemeData _base(ColorScheme scheme, bool transparentBackground) {
         borderRadius: BorderRadius.all(Radius.circular(kCardRadius)),
       ),
     ),
-    // 弹出菜单（PopupMenuButton / showMenu）统一胶囊圆角 + 表面色，去掉原生直角菜单
     popupMenuTheme: PopupMenuThemeData(
       color: scheme.surface,
       elevation: 4,
@@ -474,11 +912,9 @@ ThemeData _base(ColorScheme scheme, bool transparentBackground) {
     ),
     bottomSheetTheme: const BottomSheetThemeData(
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(kCardRadius)),
       ),
     ),
-    // 转场用「纯滑动、无淡入淡出」：既不会因透明底露黑，也不会让页面（含液态玻璃）
-    // 在跳转时淡成透明——返回录入页等场景下玻璃不会再短暂消失
     pageTransitionsTheme: const PageTransitionsTheme(
       builders: {
         TargetPlatform.android: FadePageTransitionsBuilder(),

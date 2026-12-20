@@ -53,7 +53,7 @@ Color categoryColor(String category) {
   }
 }
 
-/// 品类圆形徽章：用品类主题色的淡背景 + 同色图标，替代原来单一主题色的圆形图标
+/// 品类图标，不套圆底，靠颜色与形状区分品类
 class CategoryBadge extends StatelessWidget {
   const CategoryBadge({super.key, required this.category});
 
@@ -61,16 +61,16 @@ class CategoryBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = categoryColor(category);
-    return Container(
-      width: 40,
-      height: 40,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.16),
-        shape: BoxShape.circle,
+    return SizedBox(
+      width: 28,
+      height: 28,
+      child: Center(
+        child: Icon(
+          categoryIcon(category),
+          color: categoryColor(category),
+          size: 21,
+        ),
       ),
-      child: Icon(categoryIcon(category), color: color),
     );
   }
 }

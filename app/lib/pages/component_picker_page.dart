@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:liquid_glass_bottom_navbar_plus/liquid_glass_bottom_navbar_plus.dart';
 
 import '../data/hardware_catalog.dart';
 import '../data/hardware_library.dart';
@@ -9,7 +8,6 @@ import '../models/hardware_item.dart';
 import '../models/hardware_spec.dart';
 import '../storage/hardware_store.dart';
 import '../theme/app_theme.dart';
-import '../utils/category_icons.dart';
 
 /// 为某个槽位选配件：从硬件库、清单，或手动填价格
 /// 返回 (是否清空, 配件)；null 表示取消
@@ -214,8 +212,9 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
         child: GlassPressFeedback(
-          child: FakeGlass(
-            borderRadius: BorderRadius.circular(kNavBarRadius),
+          clipRadius: kNavBarRadius,
+          child: GlassSurface(
+            radius: kNavBarRadius,
             child: Material(
               type: MaterialType.transparency,
               child: InkWell(
@@ -230,11 +229,10 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
                       const SizedBox(width: 8),
                       Text(
                         '手动填写型号和价格',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          color: scheme.primary,
-                        ),
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                              color: scheme.primary,
+                            ),
                       ),
                     ],
                   ),
@@ -355,14 +353,8 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
             ),
           ),
           for (var i = 0; i < specs.length; i++) ...[
-            if (i > 0) const Divider(height: 1, indent: 16),
-            ListTile(
-              leading: CategoryBadge(category: specs[i].category),
-              title: Text(specs[i].model),
-              subtitle: Text(specs[i].brand),
-              trailing: _specTrailing(theme, specs[i]),
-              onTap: () => _pickSpec(specs[i]),
-            ),
+            if (i > 0) const Divider(indent: 16, endIndent: 16),
+            _specTile(theme, specs[i]),
           ],
           const SizedBox(height: 4),
         ],
@@ -370,7 +362,6 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
     );
   }
 
-  /// 品牌分组大圆角卡片（我的清单条目）
   Widget _itemBrandCard(ThemeData theme, String brand, List<HardwareItem> items) {
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
@@ -388,24 +379,8 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
             ),
           ),
           for (var i = 0; i < items.length; i++) ...[
-            if (i > 0) const Divider(height: 1, indent: 16),
-            ListTile(
-              leading: CategoryBadge(category: items[i].category),
-              title: Text(items[i].model),
-              subtitle: Text(
-                items[i].brand.isEmpty
-                    ? items[i].platform
-                    : '${items[i].brand} · ${items[i].platform}',
-              ),
-              trailing: Text(
-                '¥${_fmt(items[i].price)}',
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  color: theme.colorScheme.primary,
-                ),
-              ),
-              onTap: () => _pickItem(items[i]),
-            ),
+            if (i > 0) const Divider(indent: 16, endIndent: 16),
+            _itemTile(theme, items[i]),
           ],
           const SizedBox(height: 4),
         ],
@@ -418,27 +393,42 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
     final items = _visibleItems;
     if (lib.isEmpty && items.isEmpty) {
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Icons.search_off, size: 48, color: Colors.grey),
-            const SizedBox(height: 8),
-            Text('没有找到「${_query.trim()}」相关的配件'),
-          ],
+        child: Text(
+          '没有找到「${_query.trim()}」',
+          style: TextStyle(color: context.mutedText),
         ),
       );
     }
     return ListView(
-      // 底部留出悬浮按钮高度，避免最后一项被挡住
       padding: EdgeInsets.fromLTRB(12, 12, 12, 12 + bottomNavClearance(context)),
       children: [
         if (lib.isNotEmpty) ...[
           _sectionTitle(theme, '硬件库'),
-          for (final spec in lib) _specCard(theme, spec),
+          Card(
+            margin: const EdgeInsets.only(bottom: 12),
+            child: Column(
+              children: [
+                for (var i = 0; i < lib.length; i++) ...[
+                  if (i > 0) const Divider(indent: 16, endIndent: 16),
+                  _specTile(theme, lib[i]),
+                ],
+              ],
+            ),
+          ),
         ],
         if (items.isNotEmpty) ...[
           _sectionTitle(theme, '我的清单'),
-          for (final item in items) _itemCard(theme, item),
+          Card(
+            margin: const EdgeInsets.only(bottom: 12),
+            child: Column(
+              children: [
+                for (var i = 0; i < items.length; i++) ...[
+                  if (i > 0) const Divider(indent: 16, endIndent: 16),
+                  _itemTile(theme, items[i]),
+                ],
+              ],
+            ),
+          ),
         ],
       ],
     );
@@ -459,7 +449,7 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
       padding: const EdgeInsets.only(bottom: 8),
       child: Text(
         t,
-        style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+        style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
       ),
     );
   }
@@ -474,6 +464,7 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
           '约 ¥${_fmt(ref)}',
           style: theme.textTheme.bodySmall?.copyWith(
             color: theme.colorScheme.onSurfaceVariant,
+            fontFeatures: const [FontFeature.tabularFigures()],
           ),
         ),
         const SizedBox(width: 4),
@@ -482,56 +473,32 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
     );
   }
 
-  Widget _specCard(ThemeData theme, HardwareSpec spec) {
-    return Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      child: ListTile(
-        leading: CategoryBadge(category: spec.category),
-        title: Text(spec.model),
-        subtitle: Text(spec.brand),
-        trailing: _specTrailing(theme, spec),
-        onTap: () => _pickSpec(spec),
-      ),
+  Widget _specTile(ThemeData theme, HardwareSpec spec) {
+    return ListTile(
+      title: Text(spec.model),
+      subtitle: Text(spec.brand),
+      trailing: _specTrailing(theme, spec),
+      onTap: () => _pickSpec(spec),
     );
   }
 
-  Widget _itemCard(ThemeData theme, HardwareItem item) {
-    return Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      child: ListTile(
-        leading: CategoryBadge(category: item.category),
-        title: Text(item.model),
-        subtitle: Text(
-          item.brand.isEmpty ? item.platform : '${item.brand} · ${item.platform}',
-        ),
-        trailing: Text(
-          '¥${_fmt(item.price)}',
-          style: TextStyle(
-            fontWeight: FontWeight.bold,
-            color: theme.colorScheme.primary,
-          ),
-        ),
-        onTap: () => _pickItem(item),
+  Widget _itemTile(ThemeData theme, HardwareItem item) {
+    return ListTile(
+      title: Text(item.model),
+      subtitle: Text(
+        item.brand.isEmpty ? item.platform : '${item.brand}  ${item.platform}',
       ),
+      trailing: Text(
+        '¥${_fmt(item.price)}',
+        style: theme.textTheme.titleSmall?.copyWith(
+          fontWeight: FontWeight.bold,
+          color: theme.colorScheme.primary,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+      onTap: () => _pickItem(item),
     );
   }
-}
-
-/// 弹窗输入框：与全站统一为胶囊圆角 + 半透明底色
-InputDecoration _glassFieldDeco(BuildContext context, String label) {
-  final scheme = Theme.of(context).colorScheme;
-  OutlineInputBorder border(Color c) => OutlineInputBorder(
-        borderRadius: BorderRadius.circular(kCardRadius),
-        borderSide: BorderSide(color: c),
-      );
-  return InputDecoration(
-    labelText: label,
-    filled: true,
-    fillColor: scheme.surface.withValues(alpha: 0.4),
-    border: border(scheme.outlineVariant.withValues(alpha: 0.5)),
-    enabledBorder: border(scheme.outlineVariant.withValues(alpha: 0.5)),
-    focusedBorder: border(scheme.primary),
-  );
 }
 
 /// 手动填写型号 + 品牌 + 价格，返回 (价格, 型号, 品牌)
@@ -566,6 +533,22 @@ class _ManualEntryDialogState extends State<_ManualEntryDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    InputDecoration plain(String label, {String? hint, String? prefix}) =>
+        InputDecoration(
+          labelText: label,
+          hintText: hint,
+          prefixText: prefix,
+          filled: false,
+          border: const UnderlineInputBorder(),
+          enabledBorder: UnderlineInputBorder(
+            borderSide: BorderSide(color: scheme.outlineVariant),
+          ),
+          focusedBorder: UnderlineInputBorder(
+            borderSide: BorderSide(color: scheme.primary, width: 1.5),
+          ),
+        );
+
     return AlertDialog(
       title: Text('手动填写${widget.slotLabel}'),
       content: Form(
@@ -576,21 +559,21 @@ class _ManualEntryDialogState extends State<_ManualEntryDialog> {
             TextFormField(
               controller: _model,
               autofocus: true,
-              decoration: _glassFieldDeco(context, '型号 *'),
+              decoration: plain('型号 *'),
               validator: (v) =>
                   (v == null || v.trim().isEmpty) ? '请填写型号' : null,
             ),
             const SizedBox(height: 12),
             TextFormField(
               controller: _brand,
-              decoration: _glassFieldDeco(context, '品牌'),
+              decoration: plain('品牌', hint: '选填'),
             ),
             const SizedBox(height: 12),
             TextFormField(
               controller: _price,
               keyboardType:
                   const TextInputType.numberWithOptions(decimal: true),
-              decoration: _glassFieldDeco(context, '价格（元）*'),
+              decoration: plain('价格（元）*', prefix: '¥ '),
               validator: (v) {
                 final t = v?.trim() ?? '';
                 if (t.isEmpty) return '请填写价格';

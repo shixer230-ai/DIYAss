@@ -113,13 +113,17 @@ class _AiAnalysisPageState extends State<AiAnalysisPage> {
 
   String _friendly(Object e) {
     final s = e.toString().replaceFirst('Exception: ', '');
-    if (s.contains('登录')) return '需要登录后才能使用 AI 分析，请先在「我的」页登录';
+    if (s.contains('登录')) return '请先在「我的」页登录';
     if (s.contains('次数已用完')) return s;
-    if (s.contains('FUNCTION') || s.contains('不存在') || s.contains('not found')) {
-      return 'AI 云函数未部署，请先在云开发控制台部署 aiChat 函数';
+    if (s.contains('FUNCTION') ||
+        s.contains('不存在') ||
+        s.contains('not found') ||
+        s.contains('余额') ||
+        s.contains('402') ||
+        s.contains('Key') ||
+        s.contains('401')) {
+      return 'AI 暂时不可用，请稍后再试';
     }
-    if (s.contains('余额') || s.contains('402')) return 'DeepSeek 账户余额不足，请先充值';
-    if (s.contains('Key') || s.contains('401')) return 'AI 接口 Key 未配置或无效';
     if (s.contains('SocketException') ||
         s.contains('Connection') ||
         s.contains('网络') ||
@@ -127,7 +131,7 @@ class _AiAnalysisPageState extends State<AiAnalysisPage> {
         s.contains('超时')) {
       return '网络连接失败，请检查网络后重试';
     }
-    return '分析失败：$s';
+    return '分析失败，请稍后再试';
   }
 
   @override
@@ -145,7 +149,7 @@ class _AiAnalysisPageState extends State<AiAnalysisPage> {
     return Scaffold(
       appBar: AppBar(
         title: Text(
-          '${widget.mode == 'reliability' ? '可靠性分析' : 'AI 分析'} · ${widget.title}',
+          '${widget.mode == 'reliability' ? '可靠性分析' : 'AI 分析'}  ${widget.title}',
         ),
       ),
       body: Column(
@@ -159,8 +163,8 @@ class _AiAnalysisPageState extends State<AiAnalysisPage> {
                 child: _error != null
                     ? _errorView(theme)
                     : Text(
-                        finishedEmpty ? 'AI 没有返回内容，请重试' : '$_text$cursor',
-                        style: const TextStyle(fontSize: 15, height: 1.6),
+                        finishedEmpty ? '没有返回内容，请重试' : '$_text$cursor',
+                        style: theme.textTheme.bodyLarge?.copyWith(height: 1.6),
                       ),
               ),
             ),
@@ -170,7 +174,7 @@ class _AiAnalysisPageState extends State<AiAnalysisPage> {
               padding: const EdgeInsets.only(top: 0, bottom: 4),
               child: Text(
                 'AI 正在分析…',
-                style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+                style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
               ),
             ),
           SafeArea(
@@ -209,7 +213,7 @@ class _AiAnalysisPageState extends State<AiAnalysisPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Icon(Icons.error_outline, color: Colors.redAccent, size: 40),
+        Icon(Icons.error_outline, color: context.appColors.danger, size: 36),
         const SizedBox(height: 8),
         Text(_error!, style: theme.textTheme.bodyMedium),
       ],

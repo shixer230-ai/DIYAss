@@ -150,6 +150,8 @@ class _HardwareFormPageState extends State<HardwareFormPage> {
                   children: [
                     GlassDropdown<String>(
                       initialValue: _category,
+                      framed: false,
+                      menuMaxHeight: 220,
                       decoration: _plain(
                         '品类',
                         helperText: _categoryLocked ? '已锁定为当前分类' : null,
@@ -161,24 +163,24 @@ class _HardwareFormPageState extends State<HardwareFormPage> {
                           ? null
                           : (v) => setState(() => _category = v!),
                     ),
-                    const Divider(height: 1),
+                    const SizedBox(height: 12),
                     TextFormField(
                       controller: _modelController,
-                      decoration: _plain('型号 *', hint: '例如：i5-13600KF'),
+                      decoration: _plain('型号 *', hint: '例如 i5-13600KF'),
                       validator: (v) =>
                           (v == null || v.trim().isEmpty) ? '请填写型号' : null,
                     ),
-                    const Divider(height: 1),
+                    const SizedBox(height: 12),
                     TextFormField(
                       controller: _brandController,
-                      decoration: _plain('品牌', hint: '例如：Intel / 华硕'),
+                      decoration: _plain('品牌', hint: '选填，如 Intel / 华硕'),
                     ),
-                    const Divider(height: 1),
+                    const SizedBox(height: 12),
                     TextFormField(
                       controller: _priceController,
                       keyboardType:
                           const TextInputType.numberWithOptions(decimal: true),
-                      decoration: _plain('价格（元）*', hint: '例如：1399'),
+                      decoration: _plain('价格（元）*', hint: '例如 1399'),
                       validator: (v) {
                         final t = v?.trim() ?? '';
                         if (t.isEmpty) return '请填写价格';
@@ -188,22 +190,24 @@ class _HardwareFormPageState extends State<HardwareFormPage> {
                         return null;
                       },
                     ),
-                    const Divider(height: 1),
+                    const SizedBox(height: 12),
                     GlassDropdown<String>(
                       initialValue: _platform,
+                      framed: false,
+                      menuMaxHeight: 220,
                       decoration: _plain('购买平台'),
                       items: _platforms
                           .map((p) => DropdownMenuItem(value: p, child: Text(p)))
                           .toList(),
                       onChanged: (v) => setState(() => _platform = v!),
                     ),
-                    const Divider(height: 1),
+                    const SizedBox(height: 12),
                     TextFormField(
                       controller: _specController,
-                      decoration: _plain('参数备注', hint: '例如：LGA1700 / DDR5'),
+                      decoration: _plain('参数备注', hint: '选填，如 LGA1700 / DDR5'),
                     ),
                     if (_valueItems.isNotEmpty) ...[
-                      const Divider(height: 1),
+                      const SizedBox(height: 16),
                       _valueBenchEditor(),
                     ],
                   ],
@@ -238,15 +242,11 @@ class _HardwareFormPageState extends State<HardwareFormPage> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          '性能分（用于「分析」排行）',
-          style: theme.textTheme.titleMedium?.copyWith(
+          '性能分',
+          style: theme.textTheme.titleSmall?.copyWith(
             fontWeight: FontWeight.bold,
             color: theme.colorScheme.primary,
           ),
-        ),
-        Text(
-          '填了性能分，这个型号就能参与「分析」页的性价比排行；不填可跳过',
-          style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
         ),
         const SizedBox(height: 8),
         for (final item in _valueItems)
@@ -254,7 +254,7 @@ class _HardwareFormPageState extends State<HardwareFormPage> {
             padding: const EdgeInsets.only(bottom: 8),
             child: TextField(
               controller: _valueControllers[item.label],
-              decoration: _plain(item.label, hint: '如：约 10500'),
+              decoration: _plain(item.label, hint: '选填，如 10500'),
             ),
           ),
       ],

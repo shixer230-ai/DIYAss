@@ -101,7 +101,7 @@ class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
       context: context,
       builder: (_) => AlertDialog(
         title: const Text('删除云方案'),
-        content: Text('确定删除「${plan.name}」吗？删除后无法恢复。'),
+        content: Text('确定删除「${plan.name}」吗？删除后无法恢复'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -152,10 +152,10 @@ class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
             children: [
               Text(
                 plan.date,
-                style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+                style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
               ),
               const Spacer(),
-              const Icon(Icons.favorite, color: Colors.pink, size: 18),
+              Icon(Icons.favorite, color: context.appColors.like, size: 18),
               const SizedBox(width: 4),
               Text('${plan.likeCount}', style: theme.textTheme.bodyMedium),
             ],
@@ -171,6 +171,7 @@ class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
                 style: theme.textTheme.headlineSmall?.copyWith(
                   fontWeight: FontWeight.bold,
                   color: theme.colorScheme.primary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
             ],
@@ -179,20 +180,26 @@ class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
           Row(
             children: [
               Expanded(
-                child: FilledButton.icon(
-                  onPressed: _copying ? null : _copyToMyPlans,
-                  style: capsuleButtonStyle(theme),
-                  icon: const Icon(Icons.copy_all_outlined, size: 18),
-                  label: Text(_copying ? '复制中...' : '复制到我的方案'),
+                child: GlassPressFeedback(
+                  clipRadius: kPillRadius,
+                  child: FilledButton.icon(
+                    onPressed: _copying ? null : _copyToMyPlans,
+                    style: capsuleButtonStyle(theme),
+                    icon: const Icon(Icons.copy_all_outlined, size: 18),
+                    label: Text(_copying ? '复制中…' : '复制到我的方案'),
+                  ),
                 ),
               ),
               const SizedBox(width: 10),
               Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: _openingRadar ? null : _openRadar,
-                  style: capsuleOutlinedButtonStyle(theme),
-                  icon: const Icon(Icons.radar, size: 18),
-                  label: const Text('看雷达图'),
+                child: GlassPressFeedback(
+                  clipRadius: kPillRadius,
+                  child: OutlinedButton.icon(
+                    onPressed: _openingRadar ? null : _openRadar,
+                    style: capsuleOutlinedButtonStyle(theme),
+                    icon: const Icon(Icons.radar, size: 18),
+                    label: const Text('看雷达图'),
+                  ),
                 ),
               ),
             ],
@@ -223,7 +230,7 @@ class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
     }
     final out = <Widget>[];
     for (var i = 0; i < rows.length; i++) {
-      if (i > 0) out.add(const Divider(height: 1, indent: 56));
+      if (i > 0) out.add(const Divider(indent: 52, endIndent: 16));
       out.add(rows[i]);
     }
     return out;
@@ -256,16 +263,17 @@ class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
                   if (brand.isNotEmpty)
                     Text(
                       brand,
-                      style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+                      style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                     ),
                 ],
               ),
             ),
             Text(
               '¥${_fmt(price)}',
-              style: TextStyle(
+              style: theme.textTheme.titleSmall?.copyWith(
                 fontWeight: FontWeight.bold,
                 color: theme.colorScheme.primary,
+                fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),
             const SizedBox(width: 4),

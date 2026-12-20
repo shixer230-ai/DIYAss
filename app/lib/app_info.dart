@@ -2,7 +2,7 @@
 // 版本号与署名在此统一维护，避免多处写死
 
 /// 当前对外版本号（显示在「我的」页）
-const String kAppVersion = '4.1.2';
+const String kAppVersion = '4.2.0';
 
 /// 捐赠/增加云服务额度的赞助链接（爱发电等网页）；留空时「增加云服务额度」会提示未配置
 const String kDonateUrl = 'https://afdian.com/a/DIYAss';
@@ -16,6 +16,14 @@ class VersionLogEntry {
 }
 
 const List<VersionLogEntry> kVersionLog = [
+  VersionLogEntry('4.2.0', [
+    '双六维雷达图升级至 DIYAss-2.0 算法：优化视频创作、游戏与 AI 评分，新增核显自动估算、老显卡 Fire Strike 折算与型号参数解析',
+    '雷达图新增同价位均衡参考虚线轮廓，超参考亮点红色高亮并自动展示配置重点',
+    '云方案新增一键复制到我的方案、直接看雷达图，以及可展开的排序与价位筛选胶囊',
+    '默认直达整机方案，新增顶部液态玻璃工具栏（雷达图 / AI 分析 / 分享）、无框内联改价与长按多选删除',
+    '全站液态玻璃视觉重构：主题色液态光晕底布、统一圆角与语义色规范、全站统一胶囊原地展开交互',
+    '版权署名新增「哈基米极其猫」',
+  ]),
   VersionLogEntry('4.1.2', [
     '硬件库新增 20 款 2025–2026 国内在售主流新品（Ultra 7 270K Plus / 250K Plus / 9850X3D / 9950X3D2 / 9500F / RTX 5090 D / RX 9070 GRE / B850·X870·B860 主板等），并支持无空格模糊搜索',
     '重做硬件名称匹配与截图导入识别算法：兼容无前缀（RTX5080 / R7 9850X3D）、非公长名、1T/16G 简写，并防止相似型号串号',
@@ -190,4 +198,5 @@ const List<VersionLogEntry> kVersionLog = [
 ];
 
 /// 设计与创作署名（防止盗用）
-const String kCredit = 'CreativeDesign ZkeRurQwQ · 蓝色大肥鱼Accomplish';
+const String kCredit =
+    'CreativeDesign ZkeRurQwQ / 蓝色大肥鱼Accomplish / 哈基米极其猫';

@@ -72,4 +72,4 @@ flutter build apk --release
 
 **注意**：DIYAss 的名称、Logo、应用图标及其他视觉设计是品牌标识（商标），不在本代码许可的授权范围内，未经授权请勿使用或冒用。
 
-Copyright 2026 CreativeDesign ZkeRurQwQ · 蓝色大肥鱼Accomplish
+Copyright 2026 CreativeDesign ZkeRurQwQ / 蓝色大肥鱼Accomplish / 哈基米极其猫

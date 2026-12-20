@@ -164,7 +164,7 @@ class _HardwareListPageState extends State<HardwareListPage>
     final lines = <String>[];
     var totalPrice = 0.0;
     for (final c in fresh) {
-      lines.add('${cat(c)} · ${c.model} · ¥${fmt(c.price)}');
+      lines.add('${cat(c)}  ${c.model}  ¥${fmt(c.price)}');
       totalPrice += c.price;
     }
     final item = HardwareItem(
@@ -256,7 +256,7 @@ class _HardwareListPageState extends State<HardwareListPage>
                         ),
                         indicator: BoxDecoration(
                           color: scheme.primary.withValues(alpha: 0.16),
-                          borderRadius: BorderRadius.circular(999),
+                          borderRadius: BorderRadius.circular(kPillRadius),
                         ),
                         labelColor: scheme.primary,
                         unselectedLabelColor: scheme.onSurfaceVariant,
@@ -368,7 +368,7 @@ class _HardwareListPageState extends State<HardwareListPage>
             ),
           ),
           for (var i = 0; i < items.length; i++) ...[
-            if (i > 0) const Divider(height: 1, indent: 16),
+            if (i > 0) const Divider(indent: 16, endIndent: 16),
             _itemTile(theme, items[i]),
           ],
           const SizedBox(height: 4),
@@ -385,16 +385,17 @@ class _HardwareListPageState extends State<HardwareListPage>
       leading: CategoryBadge(category: item.category),
       title: Text(item.model),
       subtitle: Text(
-        item.brand.isEmpty ? item.platform : '${item.brand} · ${item.platform}',
+        item.brand.isEmpty ? item.platform : '${item.brand}  ${item.platform}',
       ),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
             '¥${fmt(item.price)}',
-            style: TextStyle(
+            style: theme.textTheme.titleSmall?.copyWith(
               fontWeight: FontWeight.bold,
               color: theme.colorScheme.primary,
+              fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),
           const SizedBox(width: 4),
@@ -412,21 +413,10 @@ class _HardwareListPageState extends State<HardwareListPage>
     );
   }
 
-  /// 整机方案分类：直接读整机方案（BuildPlanStore）自动出现
   Widget _planTab() {
     if (_plans.isEmpty) return _emptyCategory('整机方案');
 
-    final entries = <Widget>[
-      // 活方案用「文件夹」风格卡片，与整机方案页的文件夹列表保持一致
-      for (final plan in _plans)
-        _PlanFolderCard(
-          plan: plan,
-          onTap: () => _openPlanById(plan.id),
-          onDeconstruct: () => _deconstructPlan(context, plan),
-        ),
-    ];
-
-    return ListView.builder(
+    return ListView(
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
@@ -436,31 +426,47 @@ class _HardwareListPageState extends State<HardwareListPage>
         12,
         12 + bottomNavClearance(context),
       ),
-      itemCount: entries.length,
-      itemBuilder: (context, index) => entries[index],
+      children: [
+        Card(
+          margin: EdgeInsets.zero,
+          child: Column(
+            children: [
+              for (var i = 0; i < _plans.length; i++) ...[
+                if (i > 0) const Divider(indent: 56, endIndent: 16),
+                _PlanFolderRow(
+                  plan: _plans[i],
+                  onTap: () => _openPlanById(_plans[i].id),
+                  onDeconstruct: () => _deconstructPlan(context, _plans[i]),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
     );
   }
 
   Widget _emptyCategory(String category) {
+    final theme = Theme.of(context);
     final isPlan = category == '整机方案';
     final content = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(
-          categoryIcon(category),
-          size: 48,
-          color: categoryColor(category),
-        ),
-        const SizedBox(height: 8),
-        const Text("啊嘞，这里还没有数据，创建第一个数据吧 (●'◡'●)"),
-        const SizedBox(height: 4),
         Text(
-          isPlan ? '在顶部「整机方案」里创建后会自动出现在这里' : '可去「硬件库」选型号，或点右下角 + 添加',
-          style: const TextStyle(color: Colors.grey, fontSize: 12),
+          "啊嘞，这里还没有数据，创建第一个数据吧 (●'◡'●)",
+          textAlign: TextAlign.center,
+          style: theme.textTheme.titleSmall,
+        ),
+        const SizedBox(height: 6),
+        Text(
+          isPlan ? '去整机方案页建一个就会出现在这里' : '去硬件库选型号，或点右下角 + 添加',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
         ),
       ],
     );
-    // 空状态也做成可滚动，让标题栏能随上滑淡出、并带橡皮筋回弹
     return LayoutBuilder(
       builder: (context, constraints) => SingleChildScrollView(
         physics: const BouncingScrollPhysics(
@@ -471,7 +477,7 @@ class _HardwareListPageState extends State<HardwareListPage>
           child: Align(
             alignment: Alignment.topCenter,
             child: Padding(
-              padding: const EdgeInsets.only(top: 48),
+              padding: const EdgeInsets.only(top: 56),
               child: content,
             ),
           ),
@@ -481,7 +487,6 @@ class _HardwareListPageState extends State<HardwareListPage>
   }
 }
 
-/// 解构整机方案产生的大圆角矩形卡片：方案名 + 总价 + 各硬件明细
 class _DeconstructedCard extends StatelessWidget {
   const _DeconstructedCard({required this.item, required this.onDelete});
 
@@ -498,10 +503,6 @@ class _DeconstructedCard extends StatelessWidget {
         item.spec.split('\n').where((e) => e.trim().isNotEmpty).toList();
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(kCardRadius),
-      ),
-      clipBehavior: Clip.antiAlias,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -512,18 +513,17 @@ class _DeconstructedCard extends StatelessWidget {
                 Expanded(
                   child: Text(
                     item.model,
-                    style: const TextStyle(
+                    style: theme.textTheme.titleMedium?.copyWith(
                       fontWeight: FontWeight.w700,
-                      fontSize: 18,
                     ),
                   ),
                 ),
                 Text(
                   '¥${_fmt(item.price)}',
-                  style: TextStyle(
+                  style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w700,
-                    fontSize: 16,
                     color: theme.colorScheme.primary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
                 IconButton(
@@ -546,10 +546,8 @@ class _DeconstructedCard extends StatelessWidget {
   }
 }
 
-/// 硬件清单「整机方案」分类里的活方案卡片：圆形文件夹图标 + 方案名 + 件数 + 总价
-/// 风格与整机方案页的文件夹列表保持一致（点击进入该方案）
-class _PlanFolderCard extends StatelessWidget {
-  const _PlanFolderCard({
+class _PlanFolderRow extends StatelessWidget {
+  const _PlanFolderRow({
     required this.plan,
     required this.onTap,
     required this.onDeconstruct,
@@ -566,76 +564,64 @@ class _PlanFolderCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final name = plan.name.isEmpty ? '未命名方案' : plan.name;
-    return Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      // 解构按钮放在 InkWell 外面，避免点击时被 onTap（进方案）抢走手势导致无反应
-      child: Row(
-        children: [
-          Expanded(
-            child: InkWell(
-              borderRadius: BorderRadius.circular(kCardRadius),
-              onTap: onTap,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 44,
-                      height: 44,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.primary.withValues(alpha: 0.12),
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.folder,
-                        color: theme.colorScheme.primary,
-                        size: 28,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w700,
-                              fontSize: 16,
-                            ),
+    // 解构按钮放在 InkWell 外，避免手势冲突
+    return Row(
+      children: [
+        Expanded(
+          child: InkWell(
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.folder,
+                    color: theme.colorScheme.primary,
+                    size: 28,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
                           ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '${plan.filledCount} 件',
-                            style: theme.textTheme.bodySmall
-                                ?.copyWith(color: Colors.grey),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${plan.filledCount} 件',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
                           ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
-                    Text(
-                      '¥${_fmt(plan.total)}',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                        color: theme.colorScheme.primary,
-                      ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '¥${_fmt(plan.total)}',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: theme.colorScheme.primary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
           ),
-          IconButton(
-            onPressed: onDeconstruct,
-            tooltip: '解构到清单',
-            icon: const Icon(Icons.call_split, size: 20),
-          ),
-        ],
-      ),
+        ),
+        IconButton(
+          onPressed: onDeconstruct,
+          tooltip: '解构到清单',
+          icon: const Icon(Icons.call_split, size: 20),
+        ),
+      ],
     );
   }
 }

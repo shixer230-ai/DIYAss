@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:liquid_glass_bottom_navbar_plus/liquid_glass_bottom_navbar_plus.dart';
 
 import '../ai/ai_analysis.dart';
 import '../analysis/value_index.dart';
@@ -304,12 +303,14 @@ class _AnalysisPageState extends State<AnalysisPage>
           ? const Center(child: CircularProgressIndicator())
           : SafeArea(
               bottom: false,
-              // 与「清单」页顶部一致的固定布局：液态玻璃分段放在非滚动区域
-              // 之前放进 NestedScrollView 里，滑动时 BackdropFilter 采样区域跟着
-              // 移动导致渲染出错；改成固定 Column 后分段不再随内容滚动，恢复正常
+              // 液态玻璃分段必须放在非滚动区，放在 NestedScrollView 里会导致实时模糊闪烁
               child: Column(
                 children: [
-                  _glassSegmented(theme),
+                  GlassSegmentedBar(
+                    labels: const ['性价比排行', 'AI 分析', '六维雷达图'],
+                    selectedIndex: _mode,
+                    onSelected: (i) => setState(() => _mode = i),
+                  ),
                   if (_mode == 0) ...[
                     _selector(theme),
                     Expanded(child: _body(theme)),
@@ -323,45 +324,11 @@ class _AnalysisPageState extends State<AnalysisPage>
     );
   }
 
-  /// 顶部液态玻璃分段（与「清单」顶部分段一致）：性价比排行 / AI 分析 / 六维雷达图
-  Widget _glassSegmented(ThemeData theme) {
-    final scheme = theme.colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-      child: GlassPressFeedback(
-        clipRadius: 24,
-        child: LiquidGlassBottomBar(
-          items: const [
-            LiquidGlassBarItem(label: '性价比排行'),
-            LiquidGlassBarItem(label: 'AI 分析'),
-            LiquidGlassBarItem(label: '六维雷达图'),
-          ],
-          selectedIndex: _mode,
-          onDestinationSelected: (i) => setState(() => _mode = i),
-          height: 48,
-          margin: EdgeInsets.zero,
-          applyBottomInset: false,
-          theme: LiquidGlassBarTheme(
-            iconColor: scheme.onSurfaceVariant,
-            selectedIconColor: scheme.primary,
-            labelStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
-            selectedLabelStyle: const TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-            ),
-            pillColor: scheme.primary.withValues(alpha: 0.14),
-            showLabels: true,
-          ),
-        ),
-      ),
-    );
-  }
-
   /// AI 分析模式：列出所有方案，点一个弹出「AI 分析 / 可靠性分析」两种选择
   Widget _aiView(ThemeData theme) => _planPicker(
         theme,
         icon: Icons.auto_awesome,
-        hint: '选择一个方案，可做常规 AI 分析，或检测功耗稳定性、魔改 CPU / 矿卡等硬件风险',
+        hint: '选一个方案，做常规分析或可靠性排查',
         onTap: _openAiChoice,
       );
 
@@ -369,7 +336,7 @@ class _AnalysisPageState extends State<AnalysisPage>
   Widget _radarView(ThemeData theme) => _planPicker(
         theme,
         icon: Icons.radar,
-        hint: '选择一个方案，从单核 / 多核 / 显卡 / 功耗 / 性价比 / 兼容性六个维度看它的轮廓',
+        hint: '选一个方案看它的六维轮廓',
         onTap: _openRadar,
       );
 
@@ -396,31 +363,50 @@ class _AnalysisPageState extends State<AnalysisPage>
           padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
           child: Text(
             hint,
-            style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+            style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
         ),
-        for (final plan in _plans) _planCard(theme, plan, icon, onTap),
+        Card(
+          margin: EdgeInsets.zero,
+          child: Column(
+            children: [
+              for (var i = 0; i < _plans.length; i++) ...[
+                if (i > 0) const Divider(indent: 56, endIndent: 16),
+                _planRow(theme, _plans[i], onTap),
+              ],
+            ],
+          ),
+        ),
       ],
     );
   }
 
-  /// 方案选择卡片：方案名 + 配件数 + 总价，点按进入分析
-  Widget _planCard(
+  Widget _planRow(
     ThemeData theme,
     BuildPlan plan,
-    IconData icon,
     void Function(BuildPlan) onTap,
   ) {
     final name = plan.name.isEmpty ? '未命名方案' : plan.name;
     final count = plan.components.length;
-    return Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      child: ListTile(
-        onTap: () => onTap(plan),
-        leading: Icon(icon, color: theme.colorScheme.primary),
-        title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: Text('$count 个配件 · 整机 ¥${_fmt(plan.total)}'),
-        trailing: const Icon(Icons.chevron_right),
+    return ListTile(
+      onTap: () => onTap(plan),
+      leading: Icon(Icons.folder, color: theme.colorScheme.primary, size: 26),
+      title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text('$count 个配件'),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '¥${_fmt(plan.total)}',
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+              color: theme.colorScheme.primary,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+          const SizedBox(width: 4),
+          Icon(Icons.chevron_right, color: theme.colorScheme.onSurfaceVariant),
+        ],
       ),
     );
   }
@@ -437,7 +423,7 @@ class _AnalysisPageState extends State<AnalysisPage>
           padding: const EdgeInsets.only(bottom: 8),
           decoration: BoxDecoration(
             color: theme.colorScheme.surface,
-            borderRadius: BorderRadius.circular(28),
+            borderRadius: BorderRadius.circular(kCardRadius),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -448,7 +434,7 @@ class _AnalysisPageState extends State<AnalysisPage>
                 margin: const EdgeInsets.symmetric(vertical: 10),
                 decoration: BoxDecoration(
                   color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.4),
-                  borderRadius: BorderRadius.circular(2),
+                  borderRadius: BorderRadius.circular(kPillRadius),
                 ),
               ),
               ListTile(
@@ -486,53 +472,56 @@ class _AnalysisPageState extends State<AnalysisPage>
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Expanded(
-            child: GlassField(
-              child: GlassDropdown<_Choice>(
-                initialValue: _selectedChoice,
-                decoration: const InputDecoration(
-                  labelText: '分析项目',
-                  prefixIcon: Icon(Icons.tune),
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                  filled: false,
-                  isDense: true,
-                ),
-                items: [
-                  for (final c in _choices)
-                    DropdownMenuItem(
-                      value: c,
-                      child: Text(c.label, overflow: TextOverflow.ellipsis),
-                    ),
-                ],
-                onChanged: _onChoiceChanged,
+            child: GlassDropdown<_Choice>(
+              initialValue: _selectedChoice,
+              menuMaxHeight: 280,
+              decoration: const InputDecoration(
+                labelText: '分析项目',
+                prefixIcon: Icon(Icons.tune),
               ),
+              items: [
+                for (final c in _choices)
+                  DropdownMenuItem(
+                    value: c,
+                    child: Text(c.label, overflow: TextOverflow.ellipsis),
+                  ),
+              ],
+              onChanged: _onChoiceChanged,
             ),
           ),
-          IconButton(
-            icon: const Icon(Icons.auto_awesome),
-            tooltip: 'AI 分析',
-            onPressed: () => setState(() => _mode = 1),
-          ),
-          IconButton(
-            icon: const Icon(Icons.add),
-            tooltip: '新建自定义项目',
-            onPressed: _addCustom,
-          ),
-          if (_isCustom)
-            IconButton(
-              icon: const Icon(Icons.edit_outlined),
-              tooltip: '编辑此项目',
-              onPressed: _editCustom,
+          SizedBox(
+            height: 48,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.auto_awesome),
+                  tooltip: 'AI 分析',
+                  onPressed: () => setState(() => _mode = 1),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.add),
+                  tooltip: '新建自定义项目',
+                  onPressed: _addCustom,
+                ),
+                if (_isCustom)
+                  IconButton(
+                    icon: const Icon(Icons.edit_outlined),
+                    tooltip: '编辑此项目',
+                    onPressed: _editCustom,
+                  ),
+                if (_isCustom)
+                  IconButton(
+                    icon: const Icon(Icons.delete_outline),
+                    tooltip: '删除此项目',
+                    onPressed: _deleteCustom,
+                  ),
+              ],
             ),
-          if (_isCustom)
-            IconButton(
-              icon: const Icon(Icons.delete_outline),
-              tooltip: '删除此项目',
-              onPressed: _deleteCustom,
-            ),
+          ),
         ],
       ),
     );
@@ -568,7 +557,7 @@ class _AnalysisPageState extends State<AnalysisPage>
             _FlyIn(
               key: ValueKey('b-${_builtin.label}-$i'),
               index: i,
-              child: _capsule(theme, results[i], topIndex),
+              child: _capsule(theme, results[i], topIndex, rank: i + 1),
             ),
         if (results.isNotEmpty && skipped > 0)
           Padding(
@@ -577,7 +566,7 @@ class _AnalysisPageState extends State<AnalysisPage>
               _isPower
                   ? '另有 $skipped 个方案未上榜（功耗数据未匹配）'
                   : '另有 $skipped 个方案未上榜（缺少「${_builtin.category}」或型号未匹配）',
-              style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),
           ),
       ],
@@ -599,6 +588,7 @@ class _AnalysisPageState extends State<AnalysisPage>
       ..sort((a, b) => indexOf(b).compareTo(indexOf(a)));
     final unscored = _plans.where((p) => custom.scoreOf(p.id) == null).toList();
 
+    final ordered = [...scored, ...unscored];
     return ListView(
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
@@ -610,76 +600,73 @@ class _AnalysisPageState extends State<AnalysisPage>
         12 + bottomNavClearance(context),
       ),
       children: [
-        Text(
-          '填写各方案的「${custom.scoreLabel}」，点 ✓ 保存后按性价比指数从高到低排行',
-          style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+          child: Text(
+            '填「${custom.scoreLabel}」后点 ✓ 保存',
+            style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+          ),
         ),
-        const SizedBox(height: 8),
-        for (var i = 0; i < scored.length; i++)
-          _CustomScoreCard(
-            key: ValueKey('${custom.id}-${scored[i].id}'),
-            plan: scored[i],
-            item: custom,
-            rank: i + 1,
-            onSave: (v) => _saveScore(custom, scored[i].id, v),
+        Card(
+          margin: EdgeInsets.zero,
+          child: Column(
+            children: [
+              for (var i = 0; i < ordered.length; i++) ...[
+                if (i > 0) const Divider(indent: 16, endIndent: 16),
+                _CustomScoreCard(
+                  key: ValueKey('${custom.id}-${ordered[i].id}'),
+                  plan: ordered[i],
+                  item: custom,
+                  rank: i < scored.length ? i + 1 : null,
+                  onSave: (v) => _saveScore(custom, ordered[i].id, v),
+                ),
+              ],
+            ],
           ),
-        for (final plan in unscored)
-          _CustomScoreCard(
-            key: ValueKey('${custom.id}-${plan.id}'),
-            plan: plan,
-            item: custom,
-            onSave: (v) => _saveScore(custom, plan.id, v),
-          ),
+        ),
       ],
     );
   }
 
   Widget _empty(ThemeData theme) {
     return Padding(
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.fromLTRB(24, 48, 24, 24),
       child: Column(
         children: [
-          const Icon(Icons.insights, size: 64, color: Colors.grey),
-          const SizedBox(height: 12),
           Text(
             _plans.isEmpty ? "啊嘞，这里还没有数据，创建第一个数据吧 (●'◡'●)" : '没有可评分的方案',
-            style: theme.textTheme.bodyMedium,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.titleSmall,
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 6),
           Text(
             _plans.isEmpty
-                ? '先去「整机方案」建一个方案，并选好 CPU / 显卡'
+                ? '先在整机方案里建一个，选好 CPU 和显卡'
                 : _isPower
-                ? '所选「整机功耗」下，方案里配件的功耗数据未匹配到硬件库'
-                : '所选「${_builtin.label}」下，方案里缺少对应部件或型号未匹配到硬件库',
+                ? '这些配件还没有功耗数据'
+                : '方案里缺少「${_builtin.label}」需要的配件',
             textAlign: TextAlign.center,
-            style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+            style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
         ],
       ),
     );
   }
 
-  /// 顶部价差提示：第一名与后续方案价差 ≥30% 时显示一次（胶囊样式，与排行胶囊统一）
+  /// 第一名与后续方案价差 ≥ 30% 时提醒一次
   Widget _priceWarnBanner(ThemeData theme) {
-    return Container(
-      height: 44,
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.symmetric(horizontal: 14),
-      decoration: BoxDecoration(
-        color: Colors.amber.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: Colors.amber.withValues(alpha: 0.4)),
-      ),
+    final warning = context.appColors.warning;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 12),
       child: Row(
         children: [
-          const Icon(Icons.warning_amber, color: Colors.amber, size: 18),
-          const SizedBox(width: 8),
+          Icon(Icons.error_outline, color: warning, size: 16),
+          const SizedBox(width: 6),
           Expanded(
             child: Text(
-              '性价比参考性较低，建议比价近似价格区间的方案',
+              '方案价位差距大，性价比仅供参考',
               overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.bodySmall?.copyWith(color: Colors.amber),
+              style: theme.textTheme.bodySmall?.copyWith(color: warning),
             ),
           ),
         ],
@@ -687,14 +674,20 @@ class _AnalysisPageState extends State<AnalysisPage>
     );
   }
 
-  /// 性价比胶囊条：整条满宽即底部导航栏的宽度（ListView 内容区 = 屏幕宽 - 24，
-  /// 与底部导航的外边距一致），第一名满宽、其余按相对百分比缩短，低于 20% 按 20% 显示
-  /// 胶囊内只显示方案名 + 数值（性价比指数 / 整机功耗），不再展示跑分、价格与序号
-  Widget _capsule(ThemeData theme, PlanValue v, double topIndex) {
+  /// 性价比条：第一名满宽，其余按相对百分比缩短，最短 32% 保证方案名可读
+  Widget _capsule(
+    ThemeData theme,
+    PlanValue v,
+    double topIndex, {
+    required int rank,
+  }) {
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final isTop = rank == 1;
     final ratio = topIndex <= 0
         ? 1.0
         : (_isPower ? topIndex / v.index : v.index / topIndex);
-    final clamped = ratio < 0.2 ? 0.2 : ratio;
+    final clamped = ratio < 0.32 ? 0.32 : ratio;
     final value = _isPower ? '${_fmt(v.index)}W' : v.index.toStringAsFixed(1);
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -702,36 +695,94 @@ class _AnalysisPageState extends State<AnalysisPage>
         alignment: Alignment.centerLeft,
         child: FractionallySizedBox(
           widthFactor: clamped,
-          child: Container(
-            height: 44,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            decoration: BoxDecoration(
-              color: theme.colorScheme.primary.withValues(alpha: 0.18),
-              borderRadius: BorderRadius.circular(22),
-              border: Border.all(
-                color: theme.colorScheme.primary.withValues(alpha: 0.38),
-              ),
-            ),
-            child: Row(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(kPillRadius),
+            child: Stack(
               children: [
-                Expanded(
-                  child: Text(
-                    v.planName,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 15,
-                      color: theme.colorScheme.onSurface,
+                Container(
+                  height: 46,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.centerLeft,
+                      end: Alignment.centerRight,
+                      colors: [
+                        scheme.primary.withValues(
+                          alpha: isTop
+                              ? (isDark ? 0.32 : 0.24)
+                              : (isDark ? 0.22 : 0.16),
+                        ),
+                        scheme.primary.withValues(
+                          alpha: isTop
+                              ? (isDark ? 0.18 : 0.12)
+                              : (isDark ? 0.10 : 0.07),
+                        ),
+                      ],
+                    ),
+                    borderRadius: BorderRadius.circular(kPillRadius),
+                    border: Border.all(
+                      color: scheme.primary.withValues(
+                        alpha: isTop ? 0.42 : 0.24,
+                      ),
+                      width: 0.75,
                     ),
                   ),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 20,
+                        child: Text(
+                          '$rank',
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            color: isTop
+                                ? context.appColors.bonus
+                                : scheme.onSurfaceVariant,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          v.planName,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: isTop ? FontWeight.w700 : FontWeight.w600,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        value,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.bold,
+                          color: scheme.primary,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(width: 8),
-                Text(
-                  value,
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 15,
-                    color: theme.colorScheme.primary,
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: 14,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Colors.white.withValues(alpha: isDark ? 0.10 : 0.35),
+                            Colors.transparent,
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -874,98 +925,86 @@ class _CustomScoreCardState extends State<_CustomScoreCard> {
         ? score / widget.plan.total * 1000
         : null;
     return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Container(
-        height: 56,
-        padding: const EdgeInsets.symmetric(horizontal: 14),
-        decoration: BoxDecoration(
-          color: theme.colorScheme.primary.withValues(alpha: 0.18),
-          borderRadius: BorderRadius.circular(28),
-          border: Border.all(
-            color: theme.colorScheme.primary.withValues(alpha: 0.38),
-          ),
-        ),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    widget.plan.name.isEmpty ? '未命名方案' : widget.plan.name,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 15,
-                    ),
-                  ),
-                  if (score != null)
-                    Text(
-                      '整机 ¥${_fmt(widget.plan.total)} · ${widget.item.scoreLabel} ${_fmt(score)}',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: Colors.grey,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            SizedBox(
-              width: 140,
-              child: TextField(
-                controller: _controller,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                decoration: InputDecoration(
-                  hintText: widget.item.scoreLabel,
-                  isDense: true,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 8,
-                  ),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.all(Radius.circular(999)),
-                  ),
-                  suffixIcon: IconButton(
-                    icon: const Icon(Icons.check, size: 18),
-                    tooltip: '保存',
-                    onPressed: _save,
-                  ),
-                ),
-                onSubmitted: (_) => _save(),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Column(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.end,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 250),
-                  transitionBuilder: (child, anim) =>
-                      FadeTransition(opacity: anim, child: child),
-                  child: Text(
-                    index == null ? '—' : index.toStringAsFixed(1),
-                    key: ValueKey(index),
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 20,
-                      color: theme.colorScheme.primary,
+                Text(
+                  widget.plan.name.isEmpty ? '未命名方案' : widget.plan.name,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (score != null)
+                  Text(
+                    '¥${_fmt(widget.plan.total)}  ${widget.item.scoreLabel} ${_fmt(score)}',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
-                ),
-                Text(
-                  '性价比指数',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: Colors.grey,
-                  ),
-                ),
               ],
             ),
-          ],
-        ),
+          ),
+          const SizedBox(width: 8),
+          SizedBox(
+            width: 132,
+            child: TextField(
+              controller: _controller,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              decoration: InputDecoration(
+                hintText: widget.item.scoreLabel,
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                border: const OutlineInputBorder(
+                  borderRadius: BorderRadius.all(Radius.circular(kPillRadius)),
+                ),
+                suffixIcon: IconButton(
+                  icon: const Icon(Icons.check, size: 18),
+                  tooltip: '保存',
+                  onPressed: _save,
+                ),
+              ),
+              onSubmitted: (_) => _save(),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              AnimatedSwitcher(
+                duration: const Duration(milliseconds: 250),
+                transitionBuilder: (child, anim) =>
+                    FadeTransition(opacity: anim, child: child),
+                child: Text(
+                  index == null ? '—' : index.toStringAsFixed(1),
+                  key: ValueKey(index),
+                  style: theme.textTheme.titleLarge?.copyWith(
+                    fontWeight: FontWeight.bold,
+                    color: theme.colorScheme.primary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+              Text(
+                '性价比',
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

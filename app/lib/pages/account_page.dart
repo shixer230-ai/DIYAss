@@ -132,7 +132,7 @@ class _AccountPageState extends State<AccountPage> {
             const SizedBox(height: 16),
             Text(
               _hint,
-              style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),
             const SizedBox(height: 16),
             if (_mode == _kRegister) ...[
@@ -215,18 +215,19 @@ class _AccountPageState extends State<AccountPage> {
   Widget _modeChip(ThemeData theme, int mode, String label) {
     final active = _mode == mode;
     return InkWell(
-      borderRadius: BorderRadius.circular(999),
+      borderRadius: BorderRadius.circular(kPillRadius),
       onTap: _busy ? null : () => _switchMode(mode),
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 10),
         alignment: Alignment.center,
         decoration: BoxDecoration(
           color: active ? theme.colorScheme.primary : Colors.transparent,
-          borderRadius: BorderRadius.circular(999),
+          borderRadius: BorderRadius.circular(kPillRadius),
           border: Border.all(
             color: active
                 ? theme.colorScheme.primary
                 : theme.colorScheme.outlineVariant,
+            width: 0.75,
           ),
         ),
         child: Text(

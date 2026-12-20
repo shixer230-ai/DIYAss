@@ -8,10 +8,10 @@ import '../models/hardware_spec.dart';
 /// 1. 高召回：电商标题常见的省略前缀（无 GeForce/Radeon/酷睿/锐龙）、无空格（RTX5080）、
 ///    非公长名（七彩虹 iGame RTX 5080 火神 OC 16G）、容量简写（1T/16G）、别名（9950X3D V2）均可识别；
 /// 2. 高精确：按匹配特异性打分 + 变体后缀边界保护，杜绝把 RTX 5070 Ti 错配成 RTX 5070、
-///    把 RTX 4070 错配成 RTX 4070 Ti Super、把 9950X3D2 错配成 9950X、把 DDR5-5600 错配成 锐龙 5 5600。
+///    把 RTX 4070 错配成 RTX 4070 Ti Super、把 9950X3D2 错配成 9950X、把 DDR5-5600 错配成 锐龙 5 5600
 
 /// 规范化用于匹配：小写 + 统一容量简写（1T→1TB、16G→16GB）+ 统一常见前缀简写（R7/U7）
-/// + 去空白与标点，保留纯字母数字与中文。
+/// + 去空白与标点，保留纯字母数字与中文
 String normalizeHardwareText(String raw) {
   var s = raw.toLowerCase();
   // 统一全角括号/符号与常见分隔符为空格，方便先做词级单位归一化
@@ -287,7 +287,7 @@ final RegExp _cpuTierPrefixBeforeDigit = RegExp(
 );
 
 /// 检查签名 [sig] 在 [normText] 的 [start..end) 处是否满足边界条件，
-/// 防止短型号误吃掉长变体（如 rtx5070 误命中 rtx5070ti，9950x 误命中 9950x3d）。
+/// 防止短型号误吃掉长变体（如 rtx5070 误命中 rtx5070ti，9950x 误命中 9950x3d）
 bool _isValidBoundary(String normText, int start, int end, String category, String sig) {
   // 1) 前边界：若签名以数字开头，前面不能紧贴另一个数字（防止 114700k 命中 14700k，或 16gb 命中 6gb）；
   //    但 CPU 系列档位（如「锐龙9」「R7」「i7」「Ultra7」去空格后紧贴 9950X3D / 14700K）属于合法边界

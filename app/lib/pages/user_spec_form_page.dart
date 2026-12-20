@@ -11,9 +11,8 @@ const _categories = ['CPU', '主板', '显卡', '内存', '硬盘', '电源', '�
 /// 参与能力雷达图的关键规格条目名（三级缓存 / 显存 / 位宽），编辑时据此回填
 const _extraSpecLabels = ['三级缓存', '显存', '位宽'];
 
-/// 自定义添加硬件型号到「我的添加」：填品类、型号、品牌、参数规格和性价比跑分
-/// 全部字段合并为一张大圆角卡片，字段间用横线分割，不再用胶囊输入框
-/// 传入 [spec] 时进入编辑模式（预填已有内容，保存时覆盖原条目）
+/// 自定义添加硬件型号到「我的添加」
+/// 传入 [spec] 时进入编辑模式，保存时覆盖原条目
 class UserSpecFormPage extends StatefulWidget {
   const UserSpecFormPage({super.key, this.spec});
 
@@ -216,7 +215,6 @@ class _UserSpecFormPageState extends State<UserSpecFormPage> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.spec == null ? '自定义添加硬件' : '编辑自定义硬件'),
@@ -235,58 +233,55 @@ class _UserSpecFormPageState extends State<UserSpecFormPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    DropdownButtonFormField<String>(
+                    GlassDropdown<String>(
                       initialValue: _category,
-                      isExpanded: true,
-                      dropdownColor: scheme.surface,
-                      borderRadius: BorderRadius.circular(kCardRadius),
+                      framed: false,
+                      menuMaxHeight: 220,
                       decoration: _plain('品类'),
                       items: _categories
                           .map((c) => DropdownMenuItem(value: c, child: Text(c)))
                           .toList(),
                       onChanged: (v) => setState(() {
                         _category = v!;
-                        // 换品类后，品牌重置为该品类的首个主流品牌
                         _brand = _brandOptions.first;
                       }),
                     ),
-                    const Divider(height: 1),
+                    const SizedBox(height: 12),
                     TextFormField(
                       controller: _modelController,
-                      decoration: _plain('型号 *', hint: '例如：i5-13600KF / RTX 3060'),
+                      decoration: _plain('型号 *', hint: '例如 i5-13600KF / RTX 3060'),
                       validator: (v) =>
                           (v == null || v.trim().isEmpty) ? '请填写型号' : null,
                     ),
-                    const Divider(height: 1),
-                    DropdownButtonFormField<String>(
+                    const SizedBox(height: 12),
+                    GlassDropdown<String>(
                       // 品类变化时用 key 重建，让品牌回退到该品类首个主流品牌
                       key: ValueKey(_category),
                       initialValue: _brand,
-                      isExpanded: true,
-                      dropdownColor: scheme.surface,
-                      borderRadius: BorderRadius.circular(kCardRadius),
+                      framed: false,
+                      menuMaxHeight: 220,
                       decoration: _plain('品牌'),
                       items: _brandOptions
                           .map((b) => DropdownMenuItem(value: b, child: Text(b)))
                           .toList(),
                       onChanged: (v) => setState(() => _brand = v!),
                     ),
-                    const Divider(height: 1),
+                    const SizedBox(height: 16),
                     _entryEditor(
                       title: '参数规格',
-                      hint: '例如：核心/线程 → 8核16线程',
+                      hint: '选填，如 核心/线程 → 8核16线程',
                       pairs: _specPairs,
                     ),
                     if (_valueItems.isNotEmpty) ...[
-                      const Divider(height: 1),
+                      const SizedBox(height: 16),
                       _valueBenchEditor(),
                     ],
                     if (_powerLabel != null) ...[
-                      const Divider(height: 1),
+                      const SizedBox(height: 16),
                       _powerEditor(),
                     ],
                     if (_extraFields.isNotEmpty) ...[
-                      const Divider(height: 1),
+                      const SizedBox(height: 16),
                       _extraSpecEditor(),
                     ],
                   ],
@@ -335,7 +330,7 @@ class _UserSpecFormPageState extends State<UserSpecFormPage> {
         ),
         Text(
           hint,
-          style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+          style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
         ),
         const SizedBox(height: 8),
         for (final p in pairs)
@@ -372,22 +367,17 @@ class _UserSpecFormPageState extends State<UserSpecFormPage> {
     );
   }
 
-  /// 性价比跑分：按当前品类列出「分析」用的跑分项，label 固定，只填数值（可跳过）
   Widget _valueBenchEditor() {
     final theme = Theme.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          '性价比跑分（用于「分析」排行）',
-          style: theme.textTheme.titleMedium?.copyWith(
+          '性价比跑分',
+          style: theme.textTheme.titleSmall?.copyWith(
             fontWeight: FontWeight.bold,
             color: theme.colorScheme.primary,
           ),
-        ),
-        Text(
-          '填了这几项，这个型号就能参与「分析」页的性价比排行；不填可跳过',
-          style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
         ),
         const SizedBox(height: 8),
         for (final item in _valueItems)
@@ -395,55 +385,45 @@ class _UserSpecFormPageState extends State<UserSpecFormPage> {
             padding: const EdgeInsets.only(bottom: 8),
             child: TextField(
               controller: _valueControllers[item.label],
-              decoration: _plain(item.label, hint: '如：约 10500'),
+              decoration: _plain(item.label, hint: '选填，如 10500'),
             ),
           ),
       ],
     );
   }
 
-  /// 功耗：CPU/显卡 填了才能参与「分析」的整机功耗排行（可跳过）
   Widget _powerEditor() {
     final theme = Theme.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          '功耗（用于「分析」整机功耗排行）',
-          style: theme.textTheme.titleMedium?.copyWith(
+          '功耗',
+          style: theme.textTheme.titleSmall?.copyWith(
             fontWeight: FontWeight.bold,
             color: theme.colorScheme.primary,
           ),
         ),
-        Text(
-          '填了功耗，这个型号就能参与「分析」页的整机功耗排行；不填可跳过',
-          style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
-        ),
         const SizedBox(height: 8),
         TextField(
           controller: _powerController,
-          decoration: _plain('功耗', hint: '如：65W / 450W'),
+          decoration: _plain('功耗', hint: '选填，如 65W / 450W'),
         ),
       ],
     );
   }
 
-  /// 关键规格：CPU 三级缓存 / 显卡显存、位宽（影响能力雷达图），可选填
   Widget _extraSpecEditor() {
     final theme = Theme.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          '关键规格（用于「能力」雷达图）',
-          style: theme.textTheme.titleMedium?.copyWith(
+          '关键规格',
+          style: theme.textTheme.titleSmall?.copyWith(
             fontWeight: FontWeight.bold,
             color: theme.colorScheme.primary,
           ),
-        ),
-        Text(
-          '三级缓存、显存、位宽会影响「能力」雷达图的游戏与 AI 等维度；填了更准，不填可跳过',
-          style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
         ),
         const SizedBox(height: 8),
         for (final f in _extraFields)
@@ -451,7 +431,7 @@ class _UserSpecFormPageState extends State<UserSpecFormPage> {
             padding: const EdgeInsets.only(bottom: 8),
             child: TextField(
               controller: _extraControllers[f.label],
-              decoration: _plain(f.label, hint: f.hint),
+              decoration: _plain(f.label, hint: '选填，${f.hint}'),
             ),
           ),
       ],

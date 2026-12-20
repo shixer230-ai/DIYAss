@@ -20,8 +20,7 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> {
   int _index = 0;
 
-  /// 切换标签页：直接切换之前用淡入过渡会让 body 短暂变透明，导致底部导航
-  /// 玻璃背后的内容「闪现」成非玻璃的空白背景，故改为无过渡的即时切换
+  /// 必须即时切换，淡入过渡会让底部玻璃导航背后的内容短暂露白
   void _switchTo(int i) {
     if (i == _index) return;
     setState(() => _index = i);
@@ -35,8 +34,9 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    // 底栏胶囊自带 margin（含底部安全区），高光需按同样的边距裁剪到玻璃内
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final navLabel = theme.textTheme.labelSmall ?? const TextStyle();
     final safeBottom = MediaQuery.of(context).viewPadding.bottom;
     final pages = [
       ListPlanPage(isActive: _index == 0),
@@ -45,10 +45,8 @@ class _HomeShellState extends State<HomeShell> {
       ProfilePage(onOpenPlanTab: _openPlanTab),
     ];
     return Scaffold(
-      // 让页面内容延伸到导航栏下方，导航栏悬浮在内容之上
       extendBody: true,
       body: IndexedStack(index: _index, children: pages),
-      // 底部导航：iOS 26 液态玻璃材质（真实折射 + 跟手滑动），对齐酷安的实现方式
       bottomNavigationBar: GlassPressFeedback(
         clipInsets: EdgeInsets.fromLTRB(12, 8, 12, 12 + safeBottom),
         child: LiquidGlassBottomBar(
@@ -60,14 +58,8 @@ class _HomeShellState extends State<HomeShell> {
           theme: LiquidGlassBarTheme(
             iconColor: scheme.onSurfaceVariant,
             selectedIconColor: scheme.primary,
-            labelStyle: const TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w500,
-            ),
-            selectedLabelStyle: const TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-            ),
+            labelStyle: navLabel.copyWith(fontWeight: FontWeight.w500),
+            selectedLabelStyle: navLabel.copyWith(fontWeight: FontWeight.w600),
             pillColor: scheme.primary.withValues(alpha: 0.14),
             showLabels: true,
           ),

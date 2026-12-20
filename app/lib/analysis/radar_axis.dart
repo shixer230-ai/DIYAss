@@ -5,25 +5,58 @@ import '../models/hardware_spec.dart';
 import 'compat_check.dart';
 import 'value_index.dart';
 
-/// 六维雷达图的一根轴：score 统一为 0..1，越大越好
+/// 雷达图算法版本标识
+const String kRadarVersion = 'DIYAss-2.0';
+
+/// 固定十二轴键名顺序（前六为性能六维，后六为场景六维）
+const List<String> kRadarAxisKeys = [
+  'single',
+  'multi',
+  'gpu',
+  'power',
+  'value',
+  'compat',
+  'aaa',
+  'esports',
+  'video',
+  'general',
+  'ai',
+  'stability',
+];
+
+/// 六维雷达图的一根轴：score 统一为 0..2（1.0 = 本版参考水平），越大越好
+/// available=false 表示依赖数据缺失，界面应显示「待测」，绘图占位 0 不参与排名
 class RadarAxis {
   final String label; // 轴名（图内显示）
-  final double score; // 0..1，越大越好
-  final String rawText; // 原始值文字（如「760」「180W」「4 级」）
-  final double? numValue; // 原始数值大小，载入动画时从 0 数到它；非数值轴为 null
+  final double score; // 0..2，缺失时为 0
+  final bool available; // 是否有有效数据；false 表示待测
+  final String rawText; // 原始值文字（如「21200」「395W」「5 级」「待测」）
+  final double? numValue; // 原始数值大小，载入动画时从 0 数到它；非数值轴或缺失为 null
+  final double? refScore; // 同等价位均衡配置参考分（0..1），无总价时为 null
 
   const RadarAxis({
     required this.label,
     required this.score,
     required this.rawText,
+    this.available = true,
     this.numValue,
+    this.refScore,
   });
 
-  /// 是否超过 100%（用于高亮显示「附加分」）
-  bool get over => score > 1.0;
+  /// 是否超过 100%（与整数百分比显示精度保持一致，避免显示「100%」却高亮）
+  bool get over => available && (score * 100).round() > 100;
 
-  /// 载入动画中的原始值文字：数值轴从 0 数到目标值；非数值轴原样返回
+  /// 相对同价均衡参考的整数百分点差值（> 0 表示领先同价均衡配置）
+  int? get deltaVsRef => available && refScore != null
+      ? (score * 100).round() - (refScore! * 100).round()
+      : null;
+
+  /// 明显领先同价均衡参考（≥ 3 个百分点），用于高亮与识别配置重点
+  bool get beatsRef => (deltaVsRef ?? 0) >= 3;
+
+  /// 载入动画中的原始值文字：缺失时返回「待测」；数值轴从 0 数到目标值；非数值轴原样返回
   String animatedRaw(double progress) {
+    if (!available) return rawText;
     final v = numValue;
     if (v == null) return rawText;
     final n = v * progress;
@@ -45,116 +78,709 @@ class CompatLevel {
   const CompatLevel(this.level, this.note, this.issues, this.bonuses);
 }
 
-/// 功耗归一化上限（W）：到 1500W 记 0 分
-const double kPowerCeiling = 1500;
+/// 底层纯数值核输出（与外部回归测试一致，保留 null 缺失语义）
+class RadarRawResult {
+  final Map<String, double?> axes;
+  final List<String> notes;
+  final double? watts;
+  final double? psuTarget;
+  final String? backendHint;
 
-/// 功耗满分线（W）：功耗 ≤ 此值记满分
-const double kPowerFull = 150;
+  const RadarRawResult(
+    this.axes,
+    this.notes,
+    this.watts,
+    this.psuTarget,
+    this.backendHint,
+  );
 
-/// 稳定性维度的功耗 0 分线（W）：比性能功耗轴更严格，高功耗更快掉分
-const double kStabilityPowerCeiling = 1000;
+  /// 绘图用占位数组（缺失以 0 占位，不可用于均值或排名）
+  List<double> get plot => [for (final k in kRadarAxisKeys) axes[k] ?? 0.0];
 
-/// 性价比权重：CPU 单核 20% + 多核 20% + 显卡 60%
-const double kCpuSingleWeight = 0.2;
-const double kCpuMultiWeight = 0.2;
-const double kGpuWeight = 0.6;
+  Map<String, Object?> toJson() => {
+        'version': kRadarVersion,
+        'scores': axes,
+        'notes': notes,
+        'watts': watts,
+        'psuTarget': psuTarget,
+        'backendHint': backendHint,
+      };
+}
+
+/// 雷达图完整评估摘要：性能六维 + 场景六维 + 兼容性 + 诊断提示 + 同价参考价位
+class RadarSummary {
+  final List<RadarAxis> perfAxes;
+  final List<RadarAxis> capAxes;
+  final CompatLevel compat;
+  final List<String> notes;
+  final double? watts;
+  final double? psuTarget;
+  final String? backendHint;
+  final double? referencePrice;
+
+  const RadarSummary({
+    required this.perfAxes,
+    required this.capAxes,
+    required this.compat,
+    required this.notes,
+    required this.watts,
+    required this.psuTarget,
+    required this.backendHint,
+    this.referencePrice,
+  });
+}
+
+/// 基于当前价位均衡参考推导出的配置重点结论
+class RadarFocus {
+  final String headline;
+  final List<RadarAxis> highlights;
+
+  const RadarFocus({required this.headline, required this.highlights});
+}
+
+/// 同等价位均衡配置参考锚点（按 DIYAss-2.0 对 7 档主流均衡配置实测校准，线性连续插值）
+const List<(double price, Map<String, double> scores)> _kPriceRefTiers = [
+  (
+    2000,
+    {
+      'single': 0.62,
+      'multi': 0.34,
+      'gpu': 0.12,
+      'power': 0.94,
+      'value': 0.90,
+      'compat': 0.80,
+      'aaa': 0.08,
+      'esports': 0.25,
+      'video': 0.30,
+      'general': 0.32,
+      'ai': 0.08,
+      'stability': 0.85,
+    },
+  ),
+  (
+    3500,
+    {
+      'single': 0.68,
+      'multi': 0.34,
+      'gpu': 0.34,
+      'power': 0.84,
+      'value': 0.72,
+      'compat': 0.80,
+      'aaa': 0.34,
+      'esports': 0.62,
+      'video': 0.42,
+      'general': 0.40,
+      'ai': 0.28,
+      'stability': 0.85,
+    },
+  ),
+  (
+    5000,
+    {
+      'single': 0.74,
+      'multi': 0.42,
+      'gpu': 0.42,
+      'power': 0.82,
+      'value': 0.60,
+      'compat': 0.85,
+      'aaa': 0.43,
+      'esports': 0.72,
+      'video': 0.50,
+      'general': 0.48,
+      'ai': 0.34,
+      'stability': 0.88,
+    },
+  ),
+  (
+    7500,
+    {
+      'single': 0.83,
+      'multi': 0.52,
+      'gpu': 0.54,
+      'power': 0.76,
+      'value': 0.52,
+      'compat': 0.88,
+      'aaa': 0.57,
+      'esports': 0.84,
+      'video': 0.67,
+      'general': 0.62,
+      'ai': 0.48,
+      'stability': 0.90,
+    },
+  ),
+  (
+    10000,
+    {
+      'single': 0.87,
+      'multi': 0.68,
+      'gpu': 0.68,
+      'power': 0.68,
+      'value': 0.46,
+      'compat': 0.90,
+      'aaa': 0.73,
+      'esports': 0.91,
+      'video': 0.81,
+      'general': 0.74,
+      'ai': 0.64,
+      'stability': 0.92,
+    },
+  ),
+  (
+    15000,
+    {
+      'single': 0.92,
+      'multi': 0.86,
+      'gpu': 0.83,
+      'power': 0.58,
+      'value': 0.37,
+      'compat': 0.92,
+      'aaa': 0.86,
+      'esports': 0.94,
+      'video': 0.91,
+      'general': 0.86,
+      'ai': 0.79,
+      'stability': 0.94,
+    },
+  ),
+  (
+    22000,
+    {
+      'single': 0.94,
+      'multi': 0.98,
+      'gpu': 0.95,
+      'power': 0.48,
+      'value': 0.28,
+      'compat': 0.94,
+      'aaa': 0.94,
+      'esports': 0.96,
+      'video': 0.96,
+      'general': 0.94,
+      'ai': 0.87,
+      'stability': 0.95,
+    },
+  ),
+];
+
+/// 按整机总价连续插值同等价位的均衡参考十二轴（总价 ≤ 0 时返回 null）
+Map<String, double>? computePriceReference(double totalPrice) {
+  if (!totalPrice.isFinite || totalPrice <= 0) return null;
+  if (totalPrice <= _kPriceRefTiers.first.$1) {
+    return Map<String, double>.unmodifiable(_kPriceRefTiers.first.$2);
+  }
+  if (totalPrice >= _kPriceRefTiers.last.$1) {
+    return Map<String, double>.unmodifiable(_kPriceRefTiers.last.$2);
+  }
+  for (var i = 0; i < _kPriceRefTiers.length - 1; i++) {
+    final lo = _kPriceRefTiers[i];
+    final hi = _kPriceRefTiers[i + 1];
+    if (totalPrice <= hi.$1) {
+      final t = (totalPrice - lo.$1) / (hi.$1 - lo.$1);
+      final out = <String, double>{};
+      for (final k in kRadarAxisKeys) {
+        final a = lo.$2[k]!;
+        final b = hi.$2[k]!;
+        out[k] = a + (b - a) * t;
+      }
+      return Map<String, double>.unmodifiable(out);
+    }
+  }
+  return Map<String, double>.unmodifiable(_kPriceRefTiers.last.$2);
+}
+
+/// 识别当前六维中领先同价均衡参考的配置重点
+RadarFocus analyzeRadarFocus(List<RadarAxis> axes) {
+  final compared = axes.where((a) => a.available && a.refScore != null).toList();
+  if (compared.isEmpty) {
+    return const RadarFocus(headline: '填写配件价格后可对照同价均衡参考', highlights: []);
+  }
+  final winners = compared.where((a) => a.beatsRef).toList()
+    ..sort((a, b) => (b.deltaVsRef ?? 0).compareTo(a.deltaVsRef ?? 0));
+  if (winners.isNotEmpty) {
+    final topNames = winners.take(2).map((a) => a.label).join('、');
+    return RadarFocus(
+      headline: '配置偏重 $topNames',
+      highlights: winners.take(3).toList(),
+    );
+  }
+  // 无明显突出项时，判断是否贴近均衡或有明显短板
+  final weakest = compared.reduce(
+    (a, b) => (a.deltaVsRef ?? 0) <= (b.deltaVsRef ?? 0) ? a : b,
+  );
+  if ((weakest.deltaVsRef ?? 0) >= -8) {
+    return const RadarFocus(headline: '整体接近同价均衡配置', highlights: []);
+  }
+  return RadarFocus(
+    headline: '相对同价均衡偏弱项：${weakest.label}',
+    highlights: const [],
+  );
+}
+
+/// 固定版本基准参考值（新品入库不再拉低已有配置得分，仅随大版本迭代调整）
+const double kRefGb6Single = 3168.0;
+const double kRefR23Single = 2275.0;
+const double kRefCpuzSingle = 940.0;
+const double kRefR23Multi = 39800.0;
+const double kRefCpuzMulti = 17200.0;
+const double kRefTimeSpyGpu = 34000.0;
+
+/// 多核与显卡性能压缩指数（比 0.6 更克制，既照顾中端观感又保留高低端梯度）
+const double kPerfCurveExponent = 0.75;
+
+/// 功耗满分区间（W）：≤ 100W 满分，≥ 1000W 记 0 分
+const double kPowerFull = 100.0;
+const double kPowerCeiling = 1000.0;
+
+/// 平台其余部件（主板/内存/硬盘/风扇）基础估算功耗（W）
+const double kPlatformBaseWatts = 50.0;
 
 /// 性价比参考整机价（元）：总价 = 此值时，综合性能直接作为性价比分
-const double kValueRefPrice = 6500;
+const double kValueRefPrice = 6500.0;
 
-/// 性能轴放宽指数：得分 = 归一化比例 ^ 此值，小于 1 会让中端硬件得分更高
-/// 越小越宽松；满分仍为 100%，超过 100% 的附加分也会被同步压缩
-const double kLeniencyExponent = 0.6;
-
-/// 电源余量充足 = 额定功率 ≥ 整机功耗 × 此比例
+/// 电源余量充足 = 额定功率 ≥ 整机估算功耗 × 此比例（用于兼容等级加分）
 const double kPsuHeadroomRatio = 1.3;
+
+/// 稳定性供电目标系数：参考目标 T = max(1.25 × 整机估算功耗, 显卡建议电源)
+const double kStabilityTargetRatio = 1.25;
 
 /// 主板供电充足 = 供电相数 ≥ 此值（如「12+2+1 相」取 12）
 const double kMbPhaseThreshold = 10;
 
-/// 显卡 / 多核性能的满分参照：取库内第 N 高值（第 N 名 = 100%）
-const int kTopRefRank = 5;
-
-/// 超过 100% 的得分上限（附加分最多显示到 200%）
+/// 超过 100% 的得分上限（附加分最多记到 200%）
 const double kMaxOverScore = 2.0;
 
-/// 单核多基准权重：降低 CPU-Z 占比（其对 Intel 偏高），以 Geekbench 6 与 Cinebench R23 为主
-const List<(String label, double weight)> kSingleBenchWeights = [
-  ('Geekbench 6 单核', 0.45),
-  ('Cinebench R23 单核', 0.35),
-  ('CPU-Z 单核', 0.20),
+/// 单核多基准配置（标签 / 固定参考值 / 权重）
+const List<(String label, double ref, double weight)> kSingleBenchConfig = [
+  ('Geekbench 6 单核', kRefGb6Single, 0.45),
+  ('Cinebench R23 单核', kRefR23Single, 0.35),
+  ('CPU-Z 单核', kRefCpuzSingle, 0.20),
 ];
 
-/// 多核多基准权重：以持续渲染负载 Cinebench R23 为主，CPU-Z 辅佐（缺 R23 时自动按可用项重分配权重）
-const List<(String label, double weight)> kMultiBenchWeights = [
-  ('Cinebench R23 多核', 0.70),
-  ('CPU-Z 多核', 0.30),
+/// 多核多基准配置（标签 / 固定参考值 / 权重）
+const List<(String label, double ref, double weight)> kMultiBenchConfig = [
+  ('Cinebench R23 多核', kRefR23Multi, 0.70),
+  ('CPU-Z 多核', kRefCpuzMulti, 0.30),
 ];
 
-/// 计算一个方案在六维雷达图上的得分（0..1，越大越好）
-/// 单核融合 GB6 / R23 / CPU-Z，多核融合 R23 / CPU-Z，消除单一 CPU-Z 对 Intel 的偏科；
-/// 单核用最高分、多核/显卡用第 5 名做参照；功耗反向；性价比用加权综合性能；兼容性用 1-5 级
-List<RadarAxis> computeRadarScores(BuildPlan plan, List<HardwareSpec> lib) {
+/// 十二轴一句话中文说明（与算法完全同步，用于雷达图算法说明卡片）
+const Map<String, String> kRadarAxisDescriptions = {
+  'single': '综合 GB6（45%）+ R23（35%）+ CPU-Z（20%）单核跑分对比固定基准，缺项按有效权重重算',
+  'multi': '以 Cinebench R23 多核（70%）为主、CPU-Z 多核（30%）为辅对比固定基准并平滑映射',
+  'gpu': '按 3DMark Time Spy 显卡分对比固定基准（34000）并平滑映射，未选独显或无跑分时显示待测',
+  'power': '估算整机功耗（CPU + 显卡 + 50W 平台基础，优先取自定义功耗），100W 以内满分、1000W 记 0 分',
+  'value': '比较每元买到的综合性能（参考价 6500 元），缺价或存在兼容问题时暂停推荐',
+  'compat': '按 1~5 级换算（每级 20 分）：无问题基础 3 级，电源余量充足与主板 ≥10 相供电各 +1 级',
+  'aaa': '按 2K 高画质估算：以显卡为主（调和平均 70%）、CPU 为辅（30%），计入 X3D、内存与显存限制',
+  'esports': '按高帧率网游估算：侧重单核与 X3D 大缓存（80%），中端显卡即接近吃满，兼顾内存容量',
+  'video': '按 4K 剪辑估算：综合单核、多核、显卡、短板、显存与内存，内存低于 32GB 会明显扣分',
+  'general': '30% 单核 + 30% 多核 + 25% 显卡 + 15% 三者最弱项，再乘以内存容量系数',
+  'ai': '显卡算力与显存容量调和平均，再乘以系统内存系数，并附对应加速后端核对提示',
+  'stability': '按电源额定功率相对负载目标的供电余量评估，存在兼容问题时强制限顶（1 级 15%、2 级 35%）',
+};
+
+/// 识别带 3D V-Cache 后缀的锐龙 X3D / X3D2 型号
+final RegExp _x3dRegex = RegExp(r'\d\s*X3D2?(?![A-Z0-9])');
+
+/// 识别常见无核显 F / KF 后缀处理器（含 250KF Plus、12490F、7500F 等）
+final RegExp _noIgpuRegex = RegExp(r'\d{3,5}K?F(?:\s|$|\b)');
+
+/// 内置核显估算信息（未选独显时供适配层使用，不改动底层纯数值核）
+class IntegratedGpuEstimate {
+  final String name;
+  final double timeSpy;
+  final double vramGb;
+  final String brand;
+
+  const IntegratedGpuEstimate({
+    required this.name,
+    required this.timeSpy,
+    required this.vramGb,
+    required this.brand,
+  });
+}
+
+/// 根据 CPU 型号估算内置核显参考性能；明确无核显（F/KF、老锐龙非 G、至强、FX）返回 null
+IntegratedGpuEstimate? estimateIntegratedGpu(String cpuModel) {
+  final raw = cpuModel.trim();
+  if (raw.isEmpty) return null;
+  final up = raw.toUpperCase();
+
+  // 明确无核显：至强 / FX / F·KF 后缀
+  if (up.contains('至强') || up.contains('XEON') || up.contains('FX-')) {
+    return null;
+  }
+  if (_noIgpuRegex.hasMatch(up)) return null;
+
+  // AMD 锐龙系列
+  final isAmd = up.contains('锐龙') || up.contains('RYZEN');
+  if (isAmd || RegExp(r'\b[35789]\d{3}(?:G|GT|X|XT|X3D2?)\b').hasMatch(up)) {
+    if (up.contains('8700G')) {
+      return const IntegratedGpuEstimate(
+        name: 'Radeon 780M',
+        timeSpy: 3100,
+        vramGb: 4,
+        brand: 'AMD',
+      );
+    }
+    if (up.contains('8600G')) {
+      return const IntegratedGpuEstimate(
+        name: 'Radeon 760M',
+        timeSpy: 2400,
+        vramGb: 4,
+        brand: 'AMD',
+      );
+    }
+    if (up.contains('8500G')) {
+      return const IntegratedGpuEstimate(
+        name: 'Radeon 740M',
+        timeSpy: 1400,
+        vramGb: 2,
+        brand: 'AMD',
+      );
+    }
+    if (up.contains('5700G')) {
+      return const IntegratedGpuEstimate(
+        name: 'Radeon Vega 8',
+        timeSpy: 1500,
+        vramGb: 2,
+        brand: 'AMD',
+      );
+    }
+    if (up.contains('5600G') || up.contains('5500GT')) {
+      return const IntegratedGpuEstimate(
+        name: 'Radeon Vega 7',
+        timeSpy: 1350,
+        vramGb: 2,
+        brand: 'AMD',
+      );
+    }
+    if (up.contains('3400G')) {
+      return const IntegratedGpuEstimate(
+        name: 'Radeon Vega 11',
+        timeSpy: 1300,
+        vramGb: 2,
+        brand: 'AMD',
+      );
+    }
+    if (up.contains('3200G')) {
+      return const IntegratedGpuEstimate(
+        name: 'Radeon Vega 8',
+        timeSpy: 900,
+        vramGb: 2,
+        brand: 'AMD',
+      );
+    }
+    // 其余带 G/GT 后缀的锐龙 APU
+    if (RegExp(r'\d{4}GT?(?![A-Z0-9])').hasMatch(up)) {
+      return const IntegratedGpuEstimate(
+        name: 'Radeon 核显',
+        timeSpy: 1300,
+        vramGb: 2,
+        brand: 'AMD',
+      );
+    }
+    // 锐龙 7000 / 9000 非 F 桌面全系标配 2CU RDNA2 亮机核显
+    if (RegExp(r'(?<![0-9])[79]\d{3}(?:X3D2?|X|XT)?(?![A-Z0-9])').hasMatch(up)) {
+      return const IntegratedGpuEstimate(
+        name: 'Radeon 亮机核显',
+        timeSpy: 600,
+        vramGb: 1,
+        brand: 'AMD',
+      );
+    }
+    // 锐龙 1000 / 2000 / 3000 / 5000 非 G/GT 明确无核显
+    return null;
+  }
+
+  // Intel 酷睿 Ultra 200 系列非 F（内置 Xe-LPG 核显）
+  if (up.contains('ULTRA')) {
+    return const IntegratedGpuEstimate(
+      name: 'Intel Xe 核显',
+      timeSpy: 1500,
+      vramGb: 2,
+      brand: 'Intel',
+    );
+  }
+
+  // Intel 酷睿 i3/i5/i7/i9 非 F
+  final coreMatch = RegExp(r'I([3579])[\s\-]*(\d{4,5})').firstMatch(up);
+  if (coreMatch != null) {
+    final tier = int.parse(coreMatch.group(1)!);
+    final numCode = int.parse(coreMatch.group(2)!);
+    final gen = numCode ~/ 1000;
+    if (gen >= 11) {
+      // 11~14 代 i7/i9 及 i5-x500/x600 为 UHD 770，其余为 UHD 730
+      final sub = numCode % 1000;
+      if (tier >= 7 || (tier == 5 && sub >= 500)) {
+        return const IntegratedGpuEstimate(
+          name: 'UHD 770 核显',
+          timeSpy: 750,
+          vramGb: 1,
+          brand: 'Intel',
+        );
+      }
+      return const IntegratedGpuEstimate(
+        name: 'UHD 730 核显',
+        timeSpy: 550,
+        vramGb: 1,
+        brand: 'Intel',
+      );
+    }
+    if (gen >= 8) {
+      return const IntegratedGpuEstimate(
+        name: 'UHD 630 核显',
+        timeSpy: 450,
+        vramGb: 1,
+        brand: 'Intel',
+      );
+    }
+    return const IntegratedGpuEstimate(
+      name: 'Intel HD 核显',
+      timeSpy: 300,
+      vramGb: 1,
+      brand: 'Intel',
+    );
+  }
+
+  return null;
+}
+
+/// 一次性计算完整双六维雷达图（性能六维 + 场景六维 + 兼容性 + 诊断提示）
+/// 适配层优先从硬件库读取规格；库内查不到时从配件型号文字智能解析（内存容量/电源瓦数/显存），
+/// 若用户尚未选内存或电源，按合理默认基准优雅降级并给出透明提示，避免整张雷达图大面积显示「待测」
+RadarSummary computeRadarSummary(BuildPlan plan, List<HardwareSpec> lib) {
+  final compat = computeCompatLevel(plan, lib);
   final cpu = plan['cpu'];
   final gpu = plan['gpu'];
+  final ramComp = plan['ram'];
+  final psuComp = plan['psu'];
 
-  final singleRatio = _cpuSingleRatio(cpu, lib);
-  final multiRatio = _cpuMultiRatio(cpu, lib);
-  final gpuScore = gpu == null ? null : valueOf(gpu, '3DMark Time Spy', lib);
-  final gpuRef = _nthBench(lib, '3DMark Time Spy', kTopRefRank);
+  // 未选独显时检查 CPU 是否带内置核显（有核显按参考档位估算，明确无核显则保持待测并提示无法亮机）
+  final igpu = gpu == null && cpu != null ? estimateIntegratedGpu(cpu.model) : null;
+  final usingIgpu = gpu == null && igpu != null;
 
-  final power = _planPower(plan, lib);
-  final compat = computeCompatLevel(plan, lib);
-  final total = plan.total;
+  final rawTimeSpy = gpu == null ? null : valueOf(gpu, '3DMark Time Spy', lib);
+  final rawFireStrike =
+      gpu == null || rawTimeSpy != null ? null : valueOf(gpu, '3DMark Fire Strike', lib);
+  // 老款 DX11 显卡缺 Time Spy 时，按 Fire Strike × 0.37 折算（GTX 970≈3600 / 980Ti≈5000）
+  final usedFireStrikeFallback = rawTimeSpy == null && rawFireStrike != null;
+  final gpuTimeSpy = usingIgpu
+      ? igpu.timeSpy
+      : (rawTimeSpy ?? (usedFireStrikeFallback ? rawFireStrike * 0.37 : null));
 
-  // 性能三项先归一化再放宽（幂运算压缩），中端硬件也能拿到较高分，满分仍为 100%
-  final s = _soften(singleRatio ?? 0);
-  final m = _soften(multiRatio ?? 0);
-  final g = _soften(_ratioAbove(gpuScore, gpuRef));
+  // 1) 智能提取内存容量 / 电源额定功率 / 显存：先查库，查不到再从型号字符串解析
+  final ramExact = _specNum(ramComp, '容量', lib) ??
+      (ramComp == null ? null : parseRamGbFromModel(ramComp.model));
+  final psuWatts = _specNum(psuComp, '额定功率', lib) ??
+      (psuComp == null ? null : parsePsuWattsFromModel(psuComp.model));
+  final vramExact = usingIgpu
+      ? igpu.vramGb
+      : (_specNum(gpu, '显存', lib) ??
+          (gpu == null ? null : parseVramGbFromModel(gpu.model)));
 
-  // 性价比用放宽后的综合性能，让「性价比」轴一并变宽松
-  final perf = kCpuSingleWeight * s + kCpuMultiWeight * m + kGpuWeight * g;
+  // 2) 优雅降级：有 CPU+显卡/核显 但未填内存/显存时，按主流 16GB/8GB 兜底估算，避免 6 个场景轴全黑
+  final usedFallbackRam = ramExact == null && cpu != null && gpuTimeSpy != null;
+  final effectiveRam = ramExact ?? (usedFallbackRam ? 16.0 : null);
+  final usedFallbackVram =
+      vramExact == null && gpu != null && gpuTimeSpy != null;
+  final effectiveVram = vramExact ?? (usedFallbackVram ? 8.0 : null);
 
-  return [
-    RadarAxis(
-      label: '单核性能',
-      score: s,
-      rawText: singleRatio == null ? '—' : '多基准 ${(singleRatio * 100).round()}',
-      numValue: singleRatio == null ? null : singleRatio * 100,
+  final raw = scoreRadarRaw({
+    'cpuModel': cpu?.model,
+    'gb6': cpu == null ? null : valueOf(cpu, 'Geekbench 6 单核', lib),
+    'r23s': cpu == null ? null : valueOf(cpu, 'Cinebench R23 单核', lib),
+    'zs': cpu == null ? null : valueOf(cpu, 'CPU-Z 单核', lib),
+    'r23m': cpu == null ? null : valueOf(cpu, 'Cinebench R23 多核', lib),
+    'zm': cpu == null ? null : valueOf(cpu, 'CPU-Z 多核', lib),
+    'tdp': _specNum(cpu, '默认TDP', lib),
+    'hasGpu': gpu != null || usingIgpu,
+    'isIgpu': usingIgpu,
+    'gpuBrand': gpu?.brand,
+    'timeSpy': gpuTimeSpy,
+    'vram': effectiveVram,
+    'gpuW': usingIgpu ? 0.0 : _specNum(gpu, '功耗', lib),
+    'recommendedW': usingIgpu ? null : _specNum(gpu, '建议电源', lib),
+    'ram': effectiveRam,
+    'psuW': psuWatts,
+    'price': plan.total > 0 ? plan.total : null,
+    'customW': plan.customPower,
+    'level': compat.level,
+  });
+
+  final a = Map<String, double?>.from(raw.axes);
+  final notes = List<String>.from(raw.notes);
+
+  if (usingIgpu) {
+    notes.remove('缺显卡建议电源，仅按负载余量估算');
+    notes.insert(
+      0,
+      '未选独显，已按内置核显（${igpu.name}）参考性能估算；大型 3A 与重度 AI 仍建议搭配独显',
+    );
+  } else if (gpu == null && cpu != null) {
+    // 明确无内置核显（F/KF、老锐龙非 G、至强、FX）
+    notes.remove('未选独显，无法据此推断核显性能，请核对 CPU 是否支持显示输出');
+    notes.remove('疑似 F/KF 处理器，请确认是否需要搭配独立显卡');
+    notes.insert(0, '该 CPU 无内置核显且未选独显，无法亮机显示输出，请先添加独立显卡');
+  }
+
+  if (usedFireStrikeFallback) {
+    notes.add('该显卡缺 Time Spy 跑分，显卡项按 Fire Strike 折算估算');
+  }
+  if (usedFallbackRam) {
+    notes.remove('内存容量未知');
+    notes.add('未填内存或未识别容量，场景分暂按 16GB 估算');
+  }
+  if (usedFallbackVram) {
+    notes.remove('显存未知');
+    notes.add('未识别显存容量，相关场景暂按 8GB 估算');
+  }
+
+  // 3) 电源或功耗缺失导致稳定性为空时，降级按兼容等级保守估算，不让稳定性变待测
+  if (a['stability'] == null) {
+    const fallbackByLevel = [0.15, 0.35, 0.60, 0.75, 0.85];
+    a['stability'] = fallbackByLevel[(compat.level - 1).clamp(0, 4)];
+    notes.remove('缺电源额定功率');
+    notes.add('未识别电源额定功率，稳定性暂按兼容等级估算');
+  }
+
+  // 仅在选配了独立显卡时展示 AI 加速后端提示
+  final backendHint = gpu != null ? raw.backendHint : null;
+
+  final s = a['single'];
+  final m = a['multi'];
+  final g = a['gpu'];
+  final pw = a['power'];
+  final val = a['value'];
+  final cmp = a['compat'];
+  final gen = a['general'];
+
+  final priceRef = computePriceReference(plan.total);
+
+  RadarAxis buildPerf(
+    String key,
+    String label,
+    double? score, {
+    required String Function(double v) rawBuilder,
+    double? Function(double v)? numBuilder,
+  }) {
+    final ref = priceRef?[key];
+    if (score == null) {
+      return RadarAxis(
+        label: label,
+        score: 0,
+        available: false,
+        rawText: '待测',
+        refScore: ref,
+      );
+    }
+    return RadarAxis(
+      label: label,
+      score: score,
+      available: true,
+      rawText: rawBuilder(score),
+      numValue: numBuilder == null ? null : numBuilder(score),
+      refScore: ref,
+    );
+  }
+
+  RadarAxis buildCap(String key, String label, double? score) {
+    final ref = priceRef?[key];
+    if (score == null) {
+      return RadarAxis(
+        label: label,
+        score: 0,
+        available: false,
+        rawText: '待测',
+        refScore: ref,
+      );
+    }
+    return RadarAxis(
+      label: label,
+      score: score,
+      available: true,
+      rawText: '${(score * 100).round()}',
+      numValue: score * 100,
+      refScore: ref,
+    );
+  }
+
+  final perfAxes = [
+    buildPerf(
+      'single',
+      '单核性能',
+      s,
+      rawBuilder: (v) => '多基准 ${(v * 100).round()}',
+      numBuilder: (v) => v * 100,
     ),
-    RadarAxis(
-      label: '多核性能',
-      score: m,
-      rawText: multiRatio == null ? '—' : '多基准 ${(multiRatio * 100).round()}',
-      numValue: multiRatio == null ? null : multiRatio * 100,
+    buildPerf(
+      'multi',
+      '多核性能',
+      m,
+      rawBuilder: (v) => '多基准 ${(v * 100).round()}',
+      numBuilder: (v) => v * 100,
     ),
-    RadarAxis(
-      label: '显卡性能',
-      score: g,
-      rawText: gpuScore == null ? '—' : _fmt(gpuScore),
-      numValue: gpuScore,
+    buildPerf(
+      'gpu',
+      '显卡性能',
+      g,
+      rawBuilder: (_) => gpuTimeSpy == null
+          ? '待测'
+          : (usingIgpu
+              ? '核显 ~${_fmt(gpuTimeSpy)}'
+              : (usedFireStrikeFallback
+                  ? '折算 ${_fmt(gpuTimeSpy)}'
+                  : _fmt(gpuTimeSpy))),
+      numBuilder: (_) => (usingIgpu || usedFireStrikeFallback) ? null : gpuTimeSpy,
     ),
-    RadarAxis(
-      label: '功耗',
-      score: power == null
-          ? 0
-          : _clamp((kPowerCeiling - power) / (kPowerCeiling - kPowerFull)),
-      rawText: power == null ? '—' : '${_fmt(power)}W',
-      numValue: power,
+    buildPerf(
+      'power',
+      '功耗',
+      pw,
+      rawBuilder: (_) => raw.watts == null ? '待测' : '${_fmt(raw.watts!)}W',
+      numBuilder: (_) => raw.watts,
     ),
-    RadarAxis(
-      label: '性价比',
-      score: total <= 0 ? 0 : _clamp(perf * kValueRefPrice / total),
-      rawText: '综合 ${(perf * 100).round()}',
-      numValue: perf * 100,
+    buildPerf(
+      'value',
+      '性价比',
+      val,
+      rawBuilder: (_) => gen == null ? '待测' : '综合 ${(gen * 100).round()}',
+      numBuilder: (_) => gen == null ? null : gen * 100,
     ),
-    RadarAxis(
-      label: '兼容性',
-      score: compat.level / 5,
-      rawText: '${compat.level} 级',
+    buildPerf(
+      'compat',
+      '兼容性',
+      cmp,
+      rawBuilder: (_) => '${compat.level} 级',
     ),
   ];
+
+  final capAxes = [
+    buildCap('aaa', '3A 游戏', a['aaa']),
+    buildCap('esports', '网游', a['esports']),
+    buildCap('video', '视频创作', a['video']),
+    buildCap('general', '综合性能', a['general']),
+    buildCap('ai', 'AI 创作', a['ai']),
+    buildCap('stability', '稳定性', a['stability']),
+  ];
+
+  return RadarSummary(
+    perfAxes: perfAxes,
+    capAxes: capAxes,
+    compat: compat,
+    notes: List.unmodifiable(notes),
+    watts: raw.watts,
+    psuTarget: raw.psuTarget,
+    backendHint: backendHint,
+    referencePrice: plan.total > 0 ? plan.total : null,
+  );
 }
+
+/// 性能六维雷达图得分（向后兼容入口）
+List<RadarAxis> computeRadarScores(BuildPlan plan, List<HardwareSpec> lib) =>
+    computeRadarSummary(plan, lib).perfAxes;
+
+/// 场景六维雷达图得分（向后兼容入口）
+List<RadarAxis> computeCapabilityScores(BuildPlan plan, List<HardwareSpec> lib) =>
+    computeRadarSummary(plan, lib).capAxes;
 
 /// 兼容性等级（1-5 级）：
 /// - 有 2 个及以上明显兼容问题 → 1 级；1 个 → 2 级
@@ -168,7 +794,6 @@ CompatLevel computeCompatLevel(BuildPlan plan, List<HardwareSpec> lib) {
   if (issues.length == 1) {
     return CompatLevel(2, '有兼容问题', msgs, const []);
   }
-  // 无明显问题：基础 3 级，再看稳定性加分
   final bonuses = <String>[
     if (_psuHeadroomOk(plan, lib)) '电源余量充足',
     if (_mbPowerOk(plan, lib)) '主板供电充足',
@@ -177,115 +802,255 @@ CompatLevel computeCompatLevel(BuildPlan plan, List<HardwareSpec> lib) {
   return CompatLevel(3 + bonuses.length, note, const [], bonuses);
 }
 
-/// 能力雷达图：基于 CPU / 显卡 / 内存容量 / CPU 三级缓存，给出六个场景维度（0..1，越大越强）
-/// 六维：3A 游戏 / 网游 / 视频创作 / 综合性能 / AI 创作 / 稳定性
-/// 游戏与综合类维度用「短板打底、强项加成」，避免顶级显卡配差 CPU 时虚高；
-/// 三级缓存（如 3D V-Cache）对游戏帧率影响明显，故游戏与综合维度给其一定权重
-List<RadarAxis> computeCapabilityScores(BuildPlan plan, List<HardwareSpec> lib) {
-  final cpu = plan['cpu'];
-  final gpu = plan['gpu'] == null ? null : valueOf(plan['gpu']!, '3DMark Time Spy', lib);
-  final vram = _specNum(plan['gpu'], '显存', lib);
-  final ramGb = _specNum(plan['ram'], '容量', lib);
-  final l3 = _specNum(cpu, '三级缓存', lib); // CPU 三级缓存容量（MB）
+/// 纯数值评分核（DIYAss v2.0-rc1）：输入原始跑分与规格，输出十二轴得分与诊断提示
+/// 缺失项返回 null，绝不把缺失值当 0 参与加权投票
+RadarRawResult scoreRadarRaw(Map<String, Object?> x) {
+  final notes = <String>[];
+  double? read(String key) => _positive(x[key]);
 
-  final gpuRef = _nthBench(lib, '3DMark Time Spy', kTopRefRank);
-  final maxVram = _maxSpecNum(lib, '显卡', '显存');
-  final maxRam = _maxSpecNum(lib, '内存', '容量');
-  final maxL3 = _maxSpecNum(lib, 'CPU', '三级缓存');
+  final s = _weightedBench(
+    [read('gb6'), read('r23s'), read('zs')],
+    const [kRefGb6Single, kRefR23Single, kRefCpuzSingle],
+    const [0.45, 0.35, 0.20],
+    '单核',
+    notes,
+  );
+  final m = _weightedBench(
+    [read('r23m'), read('zm')],
+    const [kRefR23Multi, kRefCpuzMulti],
+    const [0.70, 0.30],
+    '多核',
+    notes,
+  );
 
-  // 各输入项归一化：单核/多核采用多基准融合，消除单一 CPU-Z 偏科；显存/内存/三级缓存用最高分
-  final s = _cpuSingleRatio(cpu, lib) ?? 0.0; // 单核（GB6 + R23 + CPU-Z）
-  final m = _cpuMultiRatio(cpu, lib) ?? 0.0; // 多核（R23 + CPU-Z）
-  final g = _ratioAbove(gpu, gpuRef); // 显卡
-  final v = _ratio(vram, maxVram); // 显存
-  final r = _ratio(ramGb, maxRam); // 内存容量
-  final c = _ratio(l3, maxL3); // CPU 三级缓存容量
+  final model = (x['cpuModel'] ?? '').toString().toUpperCase();
+  final x3d = _x3dRegex.hasMatch(model);
+  if (model.trim().isEmpty) notes.add('缺 CPU 型号，未计缓存加成');
 
-  // 稳定性：兼容性等级 + 功耗反向得分（比性能六维更严格，基础合格只给 45 分）
-  const stabilityLevels = [0.0, 0.25, 0.45, 0.70, 0.95];
-  final compat = stabilityLevels[computeCompatLevel(plan, lib).level - 1];
-  final power = _planPower(plan, lib);
-  final powerScore = power == null
-      ? 0.0
-      : _clamp((kStabilityPowerCeiling - power) / (kStabilityPowerCeiling - kPowerFull));
+  final selected = x['hasGpu'];
+  final card = selected == true;
+  final ts = card ? read('timeSpy') : null;
+  final vram = card ? read('vram') : null;
+  final ram = read('ram');
 
-  // 短板打底、强项加成：较弱一方决定基础（70%），较强一方只抬 30%
-  // 用于需要 CPU 与显卡协同的场景，避免「顶级显卡配差 CPU」虚高
-  double mix(double a, double b) {
-    final lo = a < b ? a : b;
-    final hi = a > b ? a : b;
-    return 0.7 * lo + 0.3 * hi;
+  if (selected is! bool) {
+    notes.add('独显选择状态未知');
+  } else if (!card) {
+    notes.add('未选独显，无法据此推断核显性能，请核对 CPU 是否支持显示输出');
+    if (_noIgpuRegex.hasMatch(model)) {
+      notes.add('疑似 F/KF 处理器，请确认是否需要搭配独立显卡');
+    }
+  } else {
+    if (ts == null) notes.add('独显缺 Time Spy 显卡分');
+    if (ts != null && ts > kRefTimeSpyGpu * kMaxOverScore) {
+      notes.add('显卡跑分超过两倍基准，已截断');
+    }
+    if (vram == null) notes.add('显存未知');
   }
 
-  // 综合性能 = 加权平均 50% + 最弱项 50%，突出木桶效应
-  final weighted = 0.2 * s + 0.2 * m + 0.1 * c + 0.4 * g + 0.1 * r;
-  final weakest = [s, m, g].reduce((a, b) => a < b ? a : b);
-  final overall = 0.5 * weighted + 0.5 * weakest;
+  final g = ts == null ? null : _limit(ts / kRefTimeSpyGpu);
+  if (ram == null) notes.add('内存容量未知');
 
-  // 视频创作：多核（45%）+ 显卡与显存（30%）+ 内存（25%），再结合 25% 短板（多核/内存取低）
-  // 内存按剪辑体感分段映射（8G=25 / 16G=55 / 32G=85 / 64G=100），避免被库内 96G 线性拉低
-  final rVideo = _videoRamScore(ramGb);
-  final vVideo = _videoVramScore(vram);
-  final gVideo = 0.7 * g + 0.3 * vVideo;
-  final videoWeighted = 0.45 * m + 0.30 * gVideo + 0.25 * rVideo;
-  final videoWeakest = m < rVideo ? m : rVideo;
-  final videoScore = 0.75 * videoWeighted + 0.25 * videoWeakest;
+  final price = read('price');
+  final rawLevel = read('level');
+  final level = rawLevel != null &&
+          rawLevel >= 1 &&
+          rawLevel <= 5 &&
+          rawLevel == rawLevel.floorToDouble()
+      ? rawLevel
+      : null;
+  if (level == null) notes.add('兼容等级未知或越界');
+  if (level != null && level < 3) {
+    notes.add('存在兼容问题，性能仅供参考，暂停性价比推荐');
+  }
+  if (price == null) notes.add('总价无效，性价比暂不可用');
 
-  RadarAxis cap(String label, double raw) {
-    final score = raw.clamp(0.0, kMaxOverScore).toDouble();
-    return RadarAxis(
-      label: label,
-      score: score,
-      rawText: '${(score * 100).round()}',
-      numValue: score * 100,
+  // 功耗估算：有效正自定义功耗优先；否则 CPU TDP + 显卡功耗 + 50W 平台基础（核显功耗已含在 CPU TDP 中，取 0）
+  final isIgpu = x['isIgpu'] == true;
+  final tdp = read('tdp');
+  final boardPower =
+      (selected == false || isIgpu) ? 0.0 : (card ? read('gpuW') : null);
+  final estimate =
+      tdp != null && boardPower != null ? tdp + boardPower + kPlatformBaseWatts : null;
+  final custom = read('customW');
+  final w = custom ?? estimate;
+  final watts = w != null && w.isFinite ? w : null;
+  if (watts == null) notes.add('缺少整机功耗估算依据');
+  if (custom != null && estimate != null && custom < estimate * 0.75) {
+    notes.add('自定义功耗显著低于估算，请核对是否为整机功耗');
+  }
+
+  final psu = read('psuW');
+  final rec = card ? read('recommendedW') : null;
+  if (card && rec == null) notes.add('缺显卡建议电源，仅按负载余量估算');
+  if (psu == null) notes.add('缺电源额定功率');
+
+  final t = watts == null || selected is! bool
+      ? null
+      : math.max(kStabilityTargetRatio * watts, rec ?? 0.0);
+  final target = t != null && t.isFinite && t > 0 ? t : null;
+  if (psu != null && target != null && psu < target) {
+    notes.add('电源低于模型参考目标（建议 ≥ ${target.round()}W）');
+  }
+
+  final brand = (x['gpuBrand'] ?? '').toString().trim().toUpperCase();
+  const hints = {'NVIDIA': 'CUDA', 'AMD': 'ROCm', 'INTEL': 'XPU'};
+  final backend = card ? hints[brand] : null;
+
+  final axes = _kernel(
+    s,
+    m,
+    g,
+    ram,
+    vram,
+    x3d,
+    watts,
+    price,
+    level,
+    psu,
+    target,
+  );
+  return RadarRawResult(
+    Map.unmodifiable(axes),
+    List.unmodifiable(notes),
+    watts,
+    target,
+    backend == null ? null : 'AI 加速后端参考：$backend（请核对具体型号与软件支持）',
+  );
+}
+
+/// 核心十二轴数学映射：输入未舍入比值与 GB 容量，仅屏蔽缺失项所依赖的轴
+Map<String, double?> _kernel(
+  double? s,
+  double? m,
+  double? g,
+  double? ram,
+  double? vram,
+  bool x3d,
+  double? watts,
+  double? price,
+  double? level,
+  double? psu,
+  double? target,
+) {
+  final out = <String, double?>{for (final k in kRadarAxisKeys) k: null};
+  final multi = m == null ? null : math.pow(m, kPerfCurveExponent).toDouble();
+  final gpu = g == null ? null : math.pow(g, kPerfCurveExponent).toDouble();
+
+  out['single'] = s;
+  out['multi'] = multi;
+  out['gpu'] = gpu;
+  if (watts != null) {
+    out['power'] = _unit((kPowerCeiling - watts) / (kPowerCeiling - kPowerFull));
+  }
+  if (level != null) out['compat'] = level / 5.0;
+  if (psu != null && target != null && level != null) {
+    final cap = level == 1 ? 0.15 : (level == 2 ? 0.35 : 1.0);
+    out['stability'] = math.min(cap, _unit((psu / target - 0.60) / 0.50));
+  }
+
+  if (ram == null || gpu == null) return out;
+  const rKnots = [8.0, 16.0, 32.0];
+
+  if (vram != null) {
+    final capacity = _curve(
+      vram,
+      const [4.0, 8.0, 12.0, 16.0, 24.0, 32.0],
+      const [0.12, 0.40, 0.65, 0.80, 1.00, 1.10],
     );
+    final aiRam = _curve(ram, rKnots, const [0.50, 0.75, 1.00]);
+    out['ai'] = _limit(_harmonic(gpu, capacity, 0.45) * aiRam);
   }
 
-  return [
-    cap('3A 游戏', mix(0.85 * m + 0.15 * c, g)),
-    cap('网游', 0.45 * s + 0.10 * m + 0.35 * c + 0.10 * g),
-    cap('视频创作', videoScore),
-    cap('综合性能', overall),
-    cap('AI 创作', 0.45 * g + 0.35 * v + 0.2 * r),
-    cap('稳定性', 0.7 * compat + 0.3 * powerScore),
-  ];
+  if (s == null || m == null || multi == null) return out;
+  final memory = _curve(ram, rKnots, const [0.65, 0.92, 1.00]);
+  final cpu = (0.75 * s + 0.25 * _unit(m / 0.45)) * (x3d ? 1.14 : 1.0);
+  final lightGpu = _unit(gpu / 0.55);
+  final onlineRam = _curve(ram, const [8.0, 16.0], const [0.80, 1.00]);
+  out['esports'] =
+      _limit(math.min(1.15 * lightGpu, _harmonic(cpu, lightGpu, 0.80)) * onlineRam);
+
+  final floor = math.min(s, math.min(multi, gpu));
+  final general =
+      _limit((0.30 * s + 0.30 * multi + 0.25 * gpu + 0.15 * floor) * memory);
+  out['general'] = general;
+
+  if (price != null && level != null && level >= 3) {
+    out['value'] = _unit(general * kValueRefPrice / price);
+  }
+
+  if (vram == null) return out;
+  final gameVram = _curve(vram, const [4.0, 8.0, 12.0], const [0.60, 0.92, 1.00]);
+  out['aaa'] =
+      _limit(math.min(1.10 * cpu, _harmonic(cpu, gpu, 0.30)) * memory * gameVram);
+
+  final r = _curve(
+    ram,
+    const [8.0, 16.0, 32.0, 64.0, 96.0],
+    const [0.25, 0.60, 1.00, 1.08, 1.12],
+  );
+  final base = 0.20 * s +
+      0.20 * multi +
+      0.15 * gpu +
+      0.10 * math.min(multi, gpu) +
+      0.15 * _unit(vram / 12.0) +
+      0.20 * r;
+  out['video'] = _limit(base * _unit(0.60 + 0.40 * r));
+
+  return out;
 }
 
-/// CPU 单核多基准归一化得分（0..1）：融合 Geekbench 6 / Cinebench R23 / CPU-Z；
-/// 仅对当前 CPU 具备的跑分项按原权重比例重归一化，兼容只填了单项的自定义 CPU
-double? _cpuSingleRatio(PlanComponent? cpu, List<HardwareSpec> lib) {
-  if (cpu == null) return null;
-  var weightedSum = 0.0;
-  var totalWeight = 0.0;
-  for (final (label, weight) in kSingleBenchWeights) {
-    final val = valueOf(cpu, label, lib);
-    final maxVal = _maxBench(lib, label);
-    if (val != null && maxVal != null && maxVal > 0) {
-      weightedSum += _clamp(val / maxVal) * weight;
-      totalWeight += weight;
+double? _positive(Object? v) =>
+    v is num && v.isFinite && v > 0 ? v.toDouble() : null;
+
+double _unit(double v) => v.clamp(0.0, 1.0).toDouble();
+
+double _limit(double v) => v.clamp(0.0, kMaxOverScore).toDouble();
+
+/// 多基准加权：只按已有有效项重新分配权重，缺失项绝不计 0 分
+double? _weightedBench(
+  List<double?> values,
+  List<double> refs,
+  List<double> weights,
+  String label,
+  List<String> notes,
+) {
+  var sum = 0.0;
+  var weight = 0.0;
+  for (var i = 0; i < values.length; i++) {
+    final v = values[i];
+    if (v == null) continue;
+    final raw = v / refs[i];
+    if (raw > kMaxOverScore) {
+      notes.add('$label 跑分超出参考值两倍，已截断，请检查单位');
     }
+    sum += weights[i] * _limit(raw);
+    weight += weights[i];
   }
-  if (totalWeight <= 0) return null;
-  return _clamp(weightedSum / totalWeight);
+  if (weight == 0) {
+    notes.add('$label 无有效跑分');
+    return null;
+  }
+  if (weight < 0.999999) notes.add('$label 缺项，已按有效权重重算');
+  return _limit(sum / weight);
 }
 
-/// CPU 多核多基准归一化得分（允许超过 1.0，上限 kMaxOverScore）：
-/// 融合 Cinebench R23 多核（70%）与 CPU-Z 多核（30%），各按库内第 N 名归一化；
-/// 老款或自定义 CPU 缺少 R23 多核时自动按 CPU-Z 多核兜底
-double? _cpuMultiRatio(PlanComponent? cpu, List<HardwareSpec> lib) {
-  if (cpu == null) return null;
-  var weightedSum = 0.0;
-  var totalWeight = 0.0;
-  for (final (label, weight) in kMultiBenchWeights) {
-    final val = valueOf(cpu, label, lib);
-    final ref = _nthBench(lib, label, kTopRefRank);
-    if (val != null && ref != null && ref > 0) {
-      weightedSum += _ratioAbove(val, ref) * weight;
-      totalWeight += weight;
-    }
+/// 从 (0, 0) 起逐段线性插值，超过最后拐点后保持末值不变
+double _curve(double x, List<double> xs, List<double> ys) {
+  var a = 0.0;
+  var b = 0.0;
+  for (var i = 0; i < xs.length; i++) {
+    if (x <= xs[i]) return b + (ys[i] - b) * ((x - a) / (xs[i] - a));
+    a = xs[i];
+    b = ys[i];
   }
-  if (totalWeight <= 0) return null;
-  return (weightedSum / totalWeight).clamp(0.0, kMaxOverScore).toDouble();
+  return b;
+}
+
+/// 加权调和平均：天然放大木桶短板，任一项 ≤ 0 时返回 0
+double _harmonic(double a, double b, double w) {
+  if (a <= 0 || b <= 0) return 0.0;
+  return 1.0 / (w / a + (1.0 - w) / b);
 }
 
 /// 读取某配件某规格条目的数值（如「额定功率」「建议电源」「供电」），找不到返回 null
@@ -299,18 +1064,24 @@ double? _specNum(PlanComponent? comp, String label, List<HardwareSpec> lib) {
   return null;
 }
 
-/// 整机功耗：与 rankPlans 一致，自定义功耗优先，但不低于默认 CPU+显卡 功耗
+/// 整机估算功耗（用于兼容等级电源余量检查，与评分核保持一致）
 double? _planPower(BuildPlan plan, List<HardwareSpec> lib) {
-  final auto = totalPower(plan, lib);
-  if (plan.customPower != null) {
-    return auto == null ? plan.customPower : (plan.customPower! < auto ? auto : plan.customPower!);
-  }
-  return auto;
+  final custom = _positive(plan.customPower);
+  if (custom != null) return custom;
+  final tdp = _specNum(plan['cpu'], '默认TDP', lib);
+  if (tdp == null) return totalPower(plan, lib);
+  final gpu = plan['gpu'];
+  if (gpu == null) return tdp + kPlatformBaseWatts;
+  final gpuW = _specNum(gpu, '功耗', lib);
+  if (gpuW == null) return null;
+  return tdp + gpuW + kPlatformBaseWatts;
 }
 
 /// 电源余量是否充足：额定功率 ≥ 显卡建议电源，且 ≥ 整机功耗 × kPsuHeadroomRatio
 bool _psuHeadroomOk(BuildPlan plan, List<HardwareSpec> lib) {
-  final psuW = _specNum(plan['psu'], '额定功率', lib);
+  final psuComp = plan['psu'];
+  final psuW = _specNum(psuComp, '额定功率', lib) ??
+      (psuComp == null ? null : parsePsuWattsFromModel(psuComp.model));
   if (psuW == null || psuW <= 0) return false;
   final power = _planPower(plan, lib);
   if (power != null && psuW < power * kPsuHeadroomRatio) return false;
@@ -319,92 +1090,94 @@ bool _psuHeadroomOk(BuildPlan plan, List<HardwareSpec> lib) {
   return true;
 }
 
+/// 从内存型号字符串提取总容量（GB），如「32GB」「16G×2」「16GB*2」「8G x 2」
+double? parseRamGbFromModel(String model) {
+  final text = model.trim();
+  if (text.isEmpty) return null;
+  // 先看是否有显式总容量（括号外），如「32GB（16G×2）」直接返回 32，避免重复乘算
+  final outside = text.replaceAll(RegExp(r'[（(][^）)]*[）)]'), ' ');
+  final kitOutside = RegExp(
+    r'(\d+)\s*(?:GB|G)\s*[×xX*]\s*(\d+)',
+    caseSensitive: false,
+  ).firstMatch(outside);
+  if (kitOutside != null) {
+    final per = double.tryParse(kitOutside.group(1)!);
+    final cnt = double.tryParse(kitOutside.group(2)!);
+    if (per != null && cnt != null) {
+      final total = per * cnt;
+      if (total >= 4 && total <= 512) return total;
+    }
+  }
+  final totalMatch = RegExp(
+    r'(?<![0-9])(\d+)\s*(?:GB|G)(?![A-Za-z0-9])',
+    caseSensitive: false,
+  ).firstMatch(outside);
+  if (totalMatch != null) {
+    final gb = double.tryParse(totalMatch.group(1)!);
+    if (gb != null && gb >= 4 && gb <= 512) return gb;
+  }
+  // 括号外没写总容量，再看整串里的套条写法（如「（16G×2）」）
+  final kitAny = RegExp(
+    r'(\d+)\s*(?:GB|G)\s*[×xX*]\s*(\d+)',
+    caseSensitive: false,
+  ).firstMatch(text);
+  if (kitAny != null) {
+    final per = double.tryParse(kitAny.group(1)!);
+    final cnt = double.tryParse(kitAny.group(2)!);
+    if (per != null && cnt != null) {
+      final total = per * cnt;
+      if (total >= 4 && total <= 512) return total;
+    }
+  }
+  final anyGb = RegExp(
+    r'(?<![0-9])(\d+)\s*(?:GB|G)(?![A-Za-z0-9])',
+    caseSensitive: false,
+  ).firstMatch(text);
+  if (anyGb != null) {
+    final gb = double.tryParse(anyGb.group(1)!);
+    if (gb != null && gb >= 4 && gb <= 512) return gb;
+  }
+  return null;
+}
+
+/// 从电源型号字符串提取额定功率（W），如「长城 650W 金牌」「GX-750」「RM850x」「玄武 500K」
+double? parsePsuWattsFromModel(String model) {
+  final text = model.trim();
+  if (text.isEmpty) return null;
+  final explicit = RegExp(
+    r'(?<![0-9])(\d{3,4})\s*W(?![A-Za-z0-9])',
+    caseSensitive: false,
+  ).firstMatch(text);
+  if (explicit != null) {
+    final w = double.tryParse(explicit.group(1)!);
+    if (w != null && w >= 200 && w <= 2500) return w;
+  }
+  // 兼容常见电源型号编码里的功率数字（如 GX-750 / RM850x / 650K / A750GL）
+  for (final m in RegExp(r'(?<![0-9])(\d{3,4})(?![0-9])').allMatches(text)) {
+    final w = double.tryParse(m.group(1)!);
+    if (w != null && w >= 300 && w <= 2000 && w % 50 == 0) return w;
+  }
+  return null;
+}
+
+/// 从显卡型号字符串提取显存容量（GB），如「RTX 4060 Ti 16G」「RX 6750 GRE 12GB」
+double? parseVramGbFromModel(String model) {
+  final text = model.trim();
+  if (text.isEmpty) return null;
+  final m = RegExp(
+    r'(?<![0-9])(\d{1,2})\s*(?:GB|G)(?![A-Za-z0-9])',
+    caseSensitive: false,
+  ).firstMatch(text);
+  if (m == null) return null;
+  final gb = double.tryParse(m.group(1)!);
+  return gb != null && gb >= 1 && gb <= 64 ? gb : null;
+}
+
 /// 主板供电是否充足：供电相数 ≥ kMbPhaseThreshold
 bool _mbPowerOk(BuildPlan plan, List<HardwareSpec> lib) {
   final phases = _specNum(plan['motherboard'], '供电', lib);
   return phases != null && phases >= kMbPhaseThreshold;
 }
-
-/// 库内某跑分项的最高分（找不到返回 null）
-double? _maxBench(List<HardwareSpec> lib, String label) {
-  double? best;
-  for (final s in lib) {
-    for (final b in s.benchmarks) {
-      if (b.label == label) {
-        final v = parseBench(b.value);
-        if (v != null && (best == null || v > best)) best = v;
-      }
-    }
-  }
-  return best;
-}
-
-/// 库内某跑分项的第 N 高值（1 起）；不足 N 个时取最高值
-double? _nthBench(List<HardwareSpec> lib, String label, int n) {
-  final vals = <double>[];
-  for (final s in lib) {
-    for (final b in s.benchmarks) {
-      if (b.label == label) {
-        final v = parseBench(b.value);
-        if (v != null) vals.add(v);
-      }
-    }
-  }
-  if (vals.isEmpty) return null;
-  vals.sort((a, b) => b.compareTo(a));
-  return vals.length >= n ? vals[n - 1] : vals.last;
-}
-
-/// 库内某品类某规格条目的最大值（如显卡显存、内存容量），找不到返回 null
-double? _maxSpecNum(List<HardwareSpec> lib, String category, String label) {
-  double? best;
-  for (final s in lib) {
-    if (s.category != category) continue;
-    for (final spec in s.specs) {
-      if (spec.label == label) {
-        final v = parseBench(spec.value);
-        if (v != null && (best == null || v > best)) best = v;
-      }
-    }
-  }
-  return best;
-}
-
-/// 视频创作内存容量映射（分段线性）：8G=25% / 16G=55% / 32G=85% / 64G=100%，64G 以上最高 110%
-/// 避免库内 96GB 超大套条把主流 16G/32G 线性压低
-double _videoRamScore(double? ramGb) {
-  if (ramGb == null || ramGb <= 0) return 0;
-  if (ramGb <= 8) return 0.25 * (ramGb / 8);
-  if (ramGb <= 16) return 0.25 + 0.30 * ((ramGb - 8) / 8);
-  if (ramGb <= 32) return 0.55 + 0.30 * ((ramGb - 16) / 16);
-  if (ramGb <= 64) return 0.85 + 0.15 * ((ramGb - 32) / 32);
-  return (1.0 + 0.10 * ((ramGb - 64) / 32)).clamp(1.0, 1.10).toDouble();
-}
-
-/// 视频创作显存容量映射：以 16GB 为 100% 基准，大显存（24GB/32GB）最高 115%
-double _videoVramScore(double? vramGb) {
-  if (vramGb == null || vramGb <= 0) return 0;
-  return (vramGb / 16.0).clamp(0.0, 1.15).toDouble();
-}
-
-double _ratio(double? v, double? max) {
-  if (v == null || max == null || max <= 0) return 0;
-  return _clamp(v / max);
-}
-
-/// 除以参考值，允许超过 1.0（上限 kMaxOverScore），用于「第 N 名 = 100%」的轴
-double _ratioAbove(double? v, double? ref) {
-  if (v == null || ref == null || ref <= 0) return 0;
-  return (v / ref).clamp(0.0, kMaxOverScore).toDouble();
-}
-
-/// 性能轴放宽：把归一化比例做幂运算压缩，中端硬件也能拿到较高分
-double _soften(double ratio) {
-  if (ratio <= 0) return 0;
-  return math.pow(ratio, kLeniencyExponent).toDouble().clamp(0.0, kMaxOverScore);
-}
-
-double _clamp(double v) => v.clamp(0.0, 1.0).toDouble();
 
 String _fmt(double p) =>
     p == p.roundToDouble() ? p.toStringAsFixed(0) : p.toStringAsFixed(1);

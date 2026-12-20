@@ -1,5 +1,5 @@
 // DIYAss —— DIY 硬件性价比助手
-// 设计与创作：CreativeDesign ZkeRurQwQ · 蓝色大肥鱼Accomplish
+// 设计与创作：CreativeDesign ZkeRurQwQ / 蓝色大肥鱼Accomplish / 哈基米极其猫
 // 版权署名，请勿盗用
 
 import 'dart:io';
@@ -38,16 +38,9 @@ class DiyAssApp extends StatelessWidget {
         return MaterialApp(
           title: 'DIYAss',
           debugShowCheckedModeBanner: false,
-          // 全局回弹：Android 默认硬钳制，改成 iOS 式橡皮筋回弹
           scrollBehavior: const _AppScrollBehavior(),
-          theme: buildLightTheme(
-            seed: c.seed,
-            transparentBackground: c.hasBackground,
-          ),
-          darkTheme: buildDarkTheme(
-            seed: c.seed,
-            transparentBackground: c.hasBackground,
-          ),
+          theme: buildLightTheme(seed: c.seed),
+          darkTheme: buildDarkTheme(seed: c.seed),
           themeMode: c.mode,
           builder: (context, child) => _AppBackground(
             path: c.backgroundPath,
@@ -61,7 +54,7 @@ class DiyAssApp extends StatelessWidget {
   }
 }
 
-/// 全屏背景层：有背景图时铺满可选模糊，再叠半透明遮罩保证文字可读
+/// 全屏背景层：有自定义图时铺图可选模糊，默认呈现跟随主题色的柔和液态光晕底
 class _AppBackground extends StatelessWidget {
   const _AppBackground({
     required this.path,
@@ -75,9 +68,49 @@ class _AppBackground extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (path == null) return child ?? const SizedBox.shrink();
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
 
-    final scheme = Theme.of(context).colorScheme;
+    if (path == null) {
+      final base = Color.lerp(
+        isDark ? const Color(0xFF120F13) : const Color(0xFFFCF9FC),
+        scheme.primary,
+        isDark ? 0.04 : 0.025,
+      )!;
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          ColoredBox(color: base),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                center: const Alignment(0.85, -0.82),
+                radius: 1.05,
+                colors: [
+                  scheme.primary.withValues(alpha: isDark ? 0.22 : 0.14),
+                  scheme.primary.withValues(alpha: 0),
+                ],
+              ),
+            ),
+          ),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                center: const Alignment(-0.88, 0.78),
+                radius: 1.1,
+                colors: [
+                  scheme.tertiary.withValues(alpha: isDark ? 0.16 : 0.11),
+                  scheme.tertiary.withValues(alpha: 0),
+                ],
+              ),
+            ),
+          ),
+          child ?? const SizedBox.shrink(),
+        ],
+      );
+    }
+
     Widget image = Image.file(File(path!), fit: BoxFit.cover);
     if (blur) {
       image = ImageFiltered(
@@ -90,7 +123,7 @@ class _AppBackground extends StatelessWidget {
       fit: StackFit.expand,
       children: [
         image,
-        // 模糊开时遮罩更淡，模糊关时略重，保证可读
+        // 模糊开时遮罩更淡，模糊关时略重，保证文字可读
         ColoredBox(
           color: scheme.surface.withValues(alpha: blur ? 0.35 : 0.55),
         ),
@@ -100,7 +133,7 @@ class _AppBackground extends StatelessWidget {
   }
 }
 
-/// 全局滚动：Android 硬钳制改成 iOS 式橡皮筋回弹
+/// 橡皮筋滚动行为
 class _AppScrollBehavior extends MaterialScrollBehavior {
   const _AppScrollBehavior();
 

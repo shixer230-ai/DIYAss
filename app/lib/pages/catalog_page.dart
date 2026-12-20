@@ -9,7 +9,6 @@ import '../models/hardware_spec.dart';
 import '../storage/hardware_catalog_store.dart';
 import '../storage/user_spec_store.dart';
 import '../theme/app_theme.dart';
-import '../utils/category_icons.dart';
 import 'catalog_detail_page.dart';
 import 'cloud_plan_detail_page.dart';
 import 'user_spec_form_page.dart';
@@ -40,6 +39,8 @@ class _CatalogPageState extends State<CatalogPage>
   String _cloudQuery = '';
   CloudPlanBudgetFilter _cloudBudget = CloudPlanBudgetFilter.all;
   CloudPlanSort _cloudSort = CloudPlanSort.mostLiked;
+  // 当前展开的筛选面板：'sort' / 'budget' / null
+  String? _openFilter;
 
   // 公开的云方案列表（用户上传到「云方案」栏目）
   List<CloudPlan> _cloudPlans = [];
@@ -186,7 +187,7 @@ class _CatalogPageState extends State<CatalogPage>
       context: context,
       builder: (_) => AlertDialog(
         title: const Text('删除云方案'),
-        content: Text('确定删除「${p.name}」吗？删除后无法恢复。'),
+        content: Text('确定删除「${p.name}」吗？删除后无法恢复'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -317,6 +318,7 @@ class _CatalogPageState extends State<CatalogPage>
           ),
         ),
         _cloudFilterBar(),
+        _cloudFilterDrawer(),
         Expanded(
           child: RefreshIndicator(
             onRefresh: _refreshCloudPlans,
@@ -327,86 +329,194 @@ class _CatalogPageState extends State<CatalogPage>
     );
   }
 
-  /// 云方案筛选栏：排序选择 + 预算区间胶囊（横向滚动，本地筛选）
+  /// 云方案筛选栏：排序与价位分布两个可展开胶囊
   Widget _cloudFilterBar() {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return SizedBox(
-      height: 44,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+    final budgetLabel = _cloudBudget == CloudPlanBudgetFilter.all
+        ? '全部价位'
+        : _cloudBudget.label;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+      child: Row(
         children: [
-          PopupMenuButton<CloudPlanSort>(
-            initialValue: _cloudSort,
-            tooltip: '排序方式',
-            onSelected: (v) => setState(() => _cloudSort = v),
-            itemBuilder: (_) => [
-              for (final s in CloudPlanSort.values)
-                PopupMenuItem(value: s, child: Text(s.label)),
-            ],
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: scheme.primary.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(
-                  color: scheme.primary.withValues(alpha: 0.35),
-                ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.sort, size: 15, color: scheme.primary),
-                  const SizedBox(width: 4),
-                  Text(
-                    _cloudSort.label,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: scheme.primary,
-                    ),
-                  ),
-                ],
+          Expanded(
+            child: _filterCapsule(
+              theme,
+              icon: Icons.sort,
+              label: _cloudSort.label,
+              open: _openFilter == 'sort',
+              active: _openFilter == 'sort',
+              onTap: () => setState(
+                () => _openFilter = _openFilter == 'sort' ? null : 'sort',
               ),
             ),
           ),
           const SizedBox(width: 8),
-          for (final b in CloudPlanBudgetFilter.values) ...[
-            _budgetChip(b, scheme),
-            const SizedBox(width: 6),
-          ],
+          Expanded(
+            child: _filterCapsule(
+              theme,
+              icon: Icons.payments_outlined,
+              label: budgetLabel,
+              open: _openFilter == 'budget',
+              active: _openFilter == 'budget' ||
+                  _cloudBudget != CloudPlanBudgetFilter.all,
+              onTap: () => setState(
+                () => _openFilter = _openFilter == 'budget' ? null : 'budget',
+              ),
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _budgetChip(CloudPlanBudgetFilter filter, ColorScheme scheme) {
-    final selected = _cloudBudget == filter;
-    return InkWell(
-      borderRadius: BorderRadius.circular(999),
-      onTap: () => setState(() => _cloudBudget = filter),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: selected
-              ? scheme.primary.withValues(alpha: 0.16)
-              : scheme.surface.withValues(alpha: 0.45),
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: selected
-                ? scheme.primary.withValues(alpha: 0.45)
-                : scheme.outlineVariant.withValues(alpha: 0.5),
+  Widget _filterCapsule(
+    ThemeData theme, {
+    required IconData icon,
+    required String label,
+    required bool open,
+    required bool active,
+    required VoidCallback onTap,
+  }) {
+    final scheme = theme.colorScheme;
+    final fg = active ? scheme.primary : scheme.onSurface;
+    return GlassPressFeedback(
+      clipRadius: kPillRadius,
+      child: GlassSurface(
+        radius: kPillRadius,
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(kPillRadius),
+            onTap: onTap,
+            child: SizedBox(
+              height: 42,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: Row(
+                  children: [
+                    Icon(icon, size: 16, color: fg),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: fg,
+                        ),
+                      ),
+                    ),
+                    AnimatedRotation(
+                      turns: open ? 0.5 : 0.0,
+                      duration: const Duration(milliseconds: 220),
+                      curve: Curves.easeOutCubic,
+                      child: Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: 18,
+                        color: active ? scheme.primary : scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
-        child: Text(
-          filter.label,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-            color: selected ? scheme.primary : scheme.onSurfaceVariant,
+      ),
+    );
+  }
+
+  /// 排序与价位分布共用原地展开面板，与全站胶囊展开交互一致
+  Widget _cloudFilterDrawer() {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    Widget? content;
+    if (_openFilter == 'sort') {
+      content = Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < CloudPlanSort.values.length; i++) ...[
+            if (i > 0) const Divider(indent: 16, endIndent: 16),
+            _filterOptionRow(
+              theme,
+              scheme,
+              label: CloudPlanSort.values[i].label,
+              selected: _cloudSort == CloudPlanSort.values[i],
+              onTap: () => setState(() {
+                _cloudSort = CloudPlanSort.values[i];
+                _openFilter = null;
+              }),
+            ),
+          ],
+        ],
+      );
+    } else if (_openFilter == 'budget') {
+      content = Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < CloudPlanBudgetFilter.values.length; i++) ...[
+            if (i > 0) const Divider(indent: 16, endIndent: 16),
+            _filterOptionRow(
+              theme,
+              scheme,
+              label: CloudPlanBudgetFilter.values[i] == CloudPlanBudgetFilter.all
+                  ? '全部价位'
+                  : CloudPlanBudgetFilter.values[i].label,
+              selected: _cloudBudget == CloudPlanBudgetFilter.values[i],
+              onTap: () => setState(() {
+                _cloudBudget = CloudPlanBudgetFilter.values[i];
+                _openFilter = null;
+              }),
+            ),
+          ],
+        ],
+      );
+    }
+
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 240),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: content == null
+          ? const SizedBox.shrink()
+          : Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+              child: GlassSurface(radius: kCardRadius, child: content),
+            ),
+    );
+  }
+
+  Widget _filterOptionRow(
+    ThemeData theme,
+    ColorScheme scheme, {
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      type: MaterialType.transparency,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 44),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          color: selected ? scheme.primary.withValues(alpha: 0.08) : null,
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+                    color: selected ? scheme.primary : scheme.onSurface,
+                  ),
+                ),
+              ),
+              if (selected)
+                Icon(Icons.check_rounded, size: 18, color: scheme.primary),
+            ],
           ),
         ),
       ),
@@ -436,13 +546,7 @@ class _CatalogPageState extends State<CatalogPage>
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(
-              Icons.search_off,
-              size: 48,
-              color: Colors.grey,
-            ),
-            const SizedBox(height: 8),
-            Text(hint),
+            Text(hint, style: TextStyle(color: context.mutedText)),
             if (_hasCloudFilter) ...[
               const SizedBox(height: 12),
               FilledButton(
@@ -468,11 +572,11 @@ class _CatalogPageState extends State<CatalogPage>
       children: [
         if (others.isNotEmpty) ...[
           _sectionHeader('大家的方案'),
-          for (final p in others) _cloudPlanCard(p),
+          _cloudPlanGroup(others),
         ],
         if (mine.isNotEmpty) ...[
           _sectionHeader('我上传的方案'),
-          for (final p in mine) _myCloudPlanCard(p),
+          _myCloudPlanGroup(mine),
         ],
       ],
     );
@@ -541,16 +645,24 @@ class _CatalogPageState extends State<CatalogPage>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Icon(Icons.cloud_outlined, size: 48, color: Colors.grey),
-                  const SizedBox(height: 8),
-                  const Text("啊嘞，这里还没有数据，创建第一个数据吧 (●'◡'●)"),
-                  const SizedBox(height: 4),
                   Text(
-                    '在「整机方案」里点「上传到云方案」，就能把方案分享到这里',
+                    "啊嘞，这里还没有数据，创建第一个数据吧 (●'◡'●)",
                     textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.bodySmall
-                        ?.copyWith(color: Colors.grey),
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: context.mutedText,
+                        ),
                   ),
+                  if (widget.onOpenPlanTab != null) ...[
+                    const SizedBox(height: 12),
+                    FilledButton(
+                      onPressed: widget.onOpenPlanTab,
+                      style: capsuleButtonStyle(
+                        Theme.of(context),
+                        fullWidth: false,
+                      ),
+                      child: const Text('分享我的方案'),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -560,65 +672,55 @@ class _CatalogPageState extends State<CatalogPage>
     );
   }
 
-  /// 其他人上传的云方案卡片（点击进详情）
-  Widget _cloudPlanCard(CloudPlan p) {
+  /// 其他人的云方案放进同一个面板，行与行之间用细线分隔
+  Widget _cloudPlanGroup(List<CloudPlan> plans) {
     return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(kCardRadius),
-        onTap: () => _openCloudPlan(p),
-        child: _cloudPlanRow(p),
-      ),
-    );
-  }
-
-  /// 自己上传的云方案卡片（点击进详情，下方附「重传 / 删除」管理按钮）
-  Widget _myCloudPlanCard(CloudPlan p) {
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
+      margin: const EdgeInsets.only(bottom: 12),
       child: Column(
         children: [
-          InkWell(
-            borderRadius: BorderRadius.circular(kCardRadius),
-            onTap: () => _openCloudPlan(p),
-            child: _cloudPlanRow(p),
-          ),
-          const Divider(height: 1),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-            child: Row(
-              children: [
-                TextButton.icon(
-                  onPressed: _republishing
-                      ? null
-                      : () => _republishCloudPlan(p),
-                  icon: const Icon(Icons.refresh, size: 18),
-                  label: const Text('重传'),
-                ),
-                const Spacer(),
-                TextButton.icon(
-                  onPressed: () => _deleteCloudPlan(p),
-                  icon: const Icon(Icons.delete_outline, size: 18),
-                  label: const Text('删除'),
-                ),
-              ],
+          for (var i = 0; i < plans.length; i++) ...[
+            if (i > 0) const Divider(indent: 54, endIndent: 16),
+            InkWell(
+              onTap: () => _openCloudPlan(plans[i]),
+              child: _cloudPlanRow(plans[i]),
             ),
-          ),
+          ],
         ],
       ),
     );
   }
 
-  /// 云方案卡片主体行：品类徽标 + 方案名/件数日期 + 总价 + 点赞
-  Widget _cloudPlanRow(CloudPlan p) {
+  /// 自己上传的云方案合并进一个面板，右侧菜单提供重传与删除
+  Widget _myCloudPlanGroup(List<CloudPlan> plans) {
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      child: Column(
+        children: [
+          for (var i = 0; i < plans.length; i++) ...[
+            if (i > 0) const Divider(indent: 54, endIndent: 16),
+            InkWell(
+              onTap: () => _openCloudPlan(plans[i]),
+              child: _cloudPlanRow(plans[i], showOwnerMenu: true),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _cloudPlanRow(CloudPlan p, {bool showOwnerMenu = false}) {
     final theme = Theme.of(context);
     final uid = AuthService.instance.uid;
     final liked = uid != null && p.likedBy(uid);
     return Padding(
-      padding: const EdgeInsets.all(12),
+      padding: EdgeInsets.fromLTRB(16, 12, showOwnerMenu ? 4 : 12, 12),
       child: Row(
         children: [
-          const CategoryBadge(category: '整机方案'),
+          Icon(
+            Icons.folder,
+            color: theme.colorScheme.primary,
+            size: 26,
+          ),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -628,16 +730,15 @@ class _CatalogPageState extends State<CatalogPage>
                   p.name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w700,
-                    fontSize: 16,
                   ),
                 ),
-                const SizedBox(height: 4),
+                const SizedBox(height: 2),
                 Text(
-                  '${p.filledCount} 件 · ${p.date}',
+                  '${p.filledCount} 件  ${p.date}',
                   style: theme.textTheme.bodySmall
-                      ?.copyWith(color: Colors.grey),
+                      ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                 ),
               ],
             ),
@@ -645,14 +746,34 @@ class _CatalogPageState extends State<CatalogPage>
           const SizedBox(width: 8),
           Text(
             '¥${_fmtPrice(p.total)}',
-            style: TextStyle(
+            style: theme.textTheme.titleMedium?.copyWith(
               fontWeight: FontWeight.bold,
-              fontSize: 16,
               color: theme.colorScheme.primary,
+              fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),
           const SizedBox(width: 8),
           _likeButton(theme, p, liked),
+          if (showOwnerMenu)
+            PopupMenuButton<String>(
+              tooltip: '更多',
+              onSelected: (v) {
+                if (v == 'republish') _republishCloudPlan(p);
+                if (v == 'delete') _deleteCloudPlan(p);
+              },
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  value: 'republish',
+                  enabled: !_republishing,
+                  child: const Text('重传'),
+                ),
+                const PopupMenuItem(value: 'delete', child: Text('删除')),
+              ],
+              icon: Icon(
+                Icons.more_vert,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
         ],
       ),
     );
@@ -660,22 +781,25 @@ class _CatalogPageState extends State<CatalogPage>
 
   Widget _likeButton(ThemeData theme, CloudPlan p, bool liked) {
     return InkWell(
-      borderRadius: BorderRadius.circular(999),
+      borderRadius: BorderRadius.circular(kPillRadius),
       onTap: () => _toggleLike(p),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(
               liked ? Icons.favorite : Icons.favorite_border,
-              size: 22,
-              color: liked ? Colors.pink : theme.colorScheme.onSurfaceVariant,
+              size: 20,
+              color: liked
+                  ? context.appColors.like
+                  : theme.colorScheme.onSurfaceVariant,
             ),
             const SizedBox(height: 2),
             Text(
               '${p.likeCount}',
-              style: theme.textTheme.labelSmall?.copyWith(color: Colors.grey),
+              style: theme.textTheme.labelSmall
+                  ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),
           ],
         ),
@@ -730,7 +854,7 @@ class _CatalogPageState extends State<CatalogPage>
                     indicator: BoxDecoration(
                       color: Theme.of(context).colorScheme.primary
                           .withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(999),
+                      borderRadius: BorderRadius.circular(kPillRadius),
                     ),
                     labelColor: Theme.of(context).colorScheme.primary,
                     unselectedLabelColor: Theme.of(context)
@@ -793,13 +917,9 @@ class _CatalogPageState extends State<CatalogPage>
     final results = _searchResults;
     if (results.isEmpty) {
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Icons.search_off, size: 48, color: Colors.grey),
-            const SizedBox(height: 8),
-            Text('没有找到「${_query.trim()}」相关的型号'),
-          ],
+        child: Text(
+          '没有找到「${_query.trim()}」',
+          style: TextStyle(color: context.mutedText),
         ),
       );
     }
@@ -820,10 +940,7 @@ class _CatalogPageState extends State<CatalogPage>
   List<Widget> _searchSection(String category, List<HardwareSpec> results) {
     final list = results.where((s) => s.category == category).toList();
     if (list.isEmpty) return const [];
-    return [
-      _sectionHeader(category),
-      for (final s in list) _specCard(context, s),
-    ];
+    return [_brandGroupCard(category, list)];
   }
 
   Widget _sectionHeader(String title) {
@@ -906,12 +1023,6 @@ class _CatalogPageState extends State<CatalogPage>
         12 + bottomNavClearance(context),
       ),
       children: [
-        Text(
-          '预置参考型号，跑分为约值，点击查看详情',
-          style: Theme.of(context).textTheme.bodySmall
-              ?.copyWith(color: Colors.grey),
-        ),
-        const SizedBox(height: 8),
         for (final sec in sections) _brandGroupCard(sec.brand, sec.specs),
       ],
     );
@@ -935,47 +1046,26 @@ class _CatalogPageState extends State<CatalogPage>
   }
 
   Widget _emptyMine(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          children: [
-            const Icon(
-              Icons.bookmark_add_outlined,
-              size: 36,
-              color: Colors.grey,
-            ),
-            const SizedBox(height: 8),
-            const Text("啊嘞，这里还没有数据，创建第一个数据吧 (●'◡'●)"),
-            const SizedBox(height: 4),
-            Text(
-              '点「自定义添加」录入新硬件，或在预置型号详情里点「加入我的添加」收藏',
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: Colors.grey),
-            ),
-          ],
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 32, horizontal: 16),
+      child: Center(
+        child: Text(
+          "啊嘞，这里还没有数据，创建第一个数据吧 (●'◡'●)",
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: context.mutedText,
+              ),
         ),
       ),
     );
   }
 
-  /// 单个型号行（不含卡片），用于放进品牌分组大卡片内
   Widget _specTile(BuildContext context, HardwareSpec spec) {
     return ListTile(
-      leading: CategoryBadge(category: spec.category),
       title: Text(spec.model),
       subtitle: Text(spec.brand),
-      trailing: const Icon(Icons.chevron_right),
+      trailing: Icon(Icons.chevron_right, color: context.mutedText),
       onTap: () => _openDetail(spec),
-    );
-  }
-
-  /// 搜索结果里的单个型号卡片（保持独立卡片样式）
-  Widget _specCard(BuildContext context, HardwareSpec spec) {
-    return Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      child: _specTile(context, spec),
     );
   }
 
@@ -997,7 +1087,7 @@ class _CatalogPageState extends State<CatalogPage>
             ),
           ),
           for (var i = 0; i < specs.length; i++) ...[
-            if (i > 0) const Divider(height: 1, indent: 16),
+            if (i > 0) const Divider(indent: 16),
             _specTile(context, specs[i]),
           ],
           const SizedBox(height: 4),

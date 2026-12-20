@@ -1,9 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-/// 拼出适合直接粘贴去电商搜索的型号文本：
-/// 品牌非空且型号里尚未包含该品牌时自动补上品牌前缀（如「微星 MAG B760M...」），
-/// 已包含时不再重复拼接（如「海韵 FOCUS GX-750...」）。
+import '../theme/app_theme.dart';
+
+/// 拼出适合直接粘贴去电商搜索的型号文本
+/// 品牌非空且型号里尚未包含时自动补前缀，已包含则不重复拼接
 String formatCopyModelText(String model, {String brand = ''}) {
   final m = model.trim();
   final b = brand.trim();
@@ -29,8 +30,7 @@ Future<void> copyHardwareModel(
     ..showSnackBar(SnackBar(content: Text('已复制：$text')));
 }
 
-/// 紧凑型「复制型号」图标按钮：用于槽位行、清单行、云方案行右侧，
-/// 视觉尺寸与同行的删除/关闭图标保持一致，避免挤压型号名称空间。
+/// 紧凑型「复制型号」图标按钮，视觉尺寸与同行操作图标保持一致
 class CopyModelButton extends StatelessWidget {
   const CopyModelButton({
     super.key,
@@ -57,8 +57,7 @@ class CopyModelButton extends StatelessWidget {
   }
 }
 
-/// 胶囊风格「复制」轻按钮：用于硬件详情页头部，
-/// 采用全站统一的主题色浅底 + 全圆角胶囊样式。
+/// 硬件详情页头部的胶囊复制按钮
 class CopyModelPill extends StatelessWidget {
   const CopyModelPill({
     super.key,
@@ -73,35 +72,39 @@ class CopyModelPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Material(
-      type: MaterialType.transparency,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(999),
-        onTap: () => copyHardwareModel(context, model, brand: brand),
-        child: Ink(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-          decoration: BoxDecoration(
-            color: scheme.primary.withValues(alpha: 0.12),
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(
-              color: scheme.primary.withValues(alpha: 0.24),
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.copy_rounded, size: 15, color: scheme.primary),
-              const SizedBox(width: 4),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: scheme.primary,
-                ),
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return GlassPressFeedback(
+      clipRadius: kPillRadius,
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(kPillRadius),
+          onTap: () => copyHardwareModel(context, model, brand: brand),
+          child: Ink(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            decoration: BoxDecoration(
+              color: scheme.primary.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(kPillRadius),
+              border: Border.all(
+                color: scheme.primary.withValues(alpha: 0.24),
+                width: 0.5,
               ),
-            ],
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.copy_rounded, size: 15, color: scheme.primary),
+                const SizedBox(width: 4),
+                Text(
+                  label,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: scheme.primary,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

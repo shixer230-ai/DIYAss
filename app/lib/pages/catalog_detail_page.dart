@@ -116,14 +116,15 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
                   children: [
                     Text(
                       spec.model,
-                      style: const TextStyle(
-                        fontSize: 18,
+                      style: theme.textTheme.titleLarge?.copyWith(
                         fontWeight: FontWeight.bold,
                       ),
                     ),
                     Text(
-                      '${spec.brand} · ${spec.category}',
-                      style: theme.textTheme.bodySmall,
+                      '${spec.brand}  ${spec.category}',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ],
                 ),
@@ -133,35 +134,28 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
             ],
           ),
           if (refPrice != null) ...[
-            const SizedBox(height: 14),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.primary.withValues(alpha: 0.08),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(
-                  color: theme.colorScheme.primary.withValues(alpha: 0.22),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Text(
+                  '参考价（$kRefPriceDate）',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
                 ),
-              ),
-              child: Row(
-                children: [
-                  Text(
-                    '参考价（$kRefPriceDate）',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
+                const Spacer(),
+                Text(
+                  '约 ¥${refPrice.toStringAsFixed(0)}',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: theme.colorScheme.primary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
-                  const Spacer(),
-                  Text(
-                    '约 ¥${refPrice.toStringAsFixed(0)}',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
+            const SizedBox(height: 10),
+            const Divider(),
           ],
           const SizedBox(height: 20),
           _sectionTitle(theme, '参数规格'),
@@ -172,8 +166,8 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
             ...spec.benchmarks.map((e) => _entryRow(theme, e, emphasize: true)),
             const SizedBox(height: 12),
             Text(
-              '注：跑分为参考值（约），随平台、驱动版本、测试环境不同会有差异',
-              style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+              '跑分为参考约值，因平台与驱动不同略有差异',
+              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),
           ],
           const SizedBox(height: 24),
@@ -276,41 +270,58 @@ class _AddPriceDialogState extends State<_AddPriceDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       title: Text('加入清单：${widget.spec.model}'),
-      content: Form(
-        key: _formKey,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextFormField(
-              controller: _priceController,
-              autofocus: true,
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
-              decoration: InputDecoration(
-                labelText: '价格（元）*',
-                hintText: '例如：1399',
-                helperText: _refPrice == null
-                    ? null
-                    : '已预填 $kRefPriceDate 参考价，可改为实付价',
+      content: SingleChildScrollView(
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextFormField(
+                controller: _priceController,
+                autofocus: true,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                decoration: InputDecoration(
+                  labelText: '价格（元）*',
+                  prefixText: '¥ ',
+                  hintText: '例如 1399',
+                  helperText: _refPrice == null
+                      ? null
+                      : '已预填 $kRefPriceDate 参考价，可直接修改',
+                  filled: false,
+                  border: const UnderlineInputBorder(),
+                  enabledBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(
+                      color: Theme.of(context).colorScheme.outlineVariant,
+                    ),
+                  ),
+                  focusedBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(
+                      color: Theme.of(context).colorScheme.primary,
+                      width: 1.5,
+                    ),
+                  ),
+                ),
+                validator: (v) {
+                  final t = v?.trim() ?? '';
+                  if (t.isEmpty) return '请填写价格';
+                  final n = double.tryParse(t);
+                  if (n == null || n <= 0) return '价格格式不对';
+                  return null;
+                },
               ),
-              validator: (v) {
-                final t = v?.trim() ?? '';
-                if (t.isEmpty) return '请填写价格';
-                final n = double.tryParse(t);
-                if (n == null || n <= 0) return '价格格式不对';
-                return null;
-              },
-            ),
-            const SizedBox(height: 16),
-            GlassDropdown<String>(
-              initialValue: _platform,
-              decoration: const InputDecoration(labelText: '购买平台'),
-              items: _platforms
-                  .map((p) => DropdownMenuItem(value: p, child: Text(p)))
-                  .toList(),
-              onChanged: (v) => setState(() => _platform = v!),
-            ),
-          ],
+              const SizedBox(height: 16),
+              GlassDropdown<String>(
+                initialValue: _platform,
+                menuMaxHeight: 180,
+                decoration: const InputDecoration(labelText: '购买平台'),
+                items: _platforms
+                    .map((p) => DropdownMenuItem(value: p, child: Text(p)))
+                    .toList(),
+                onChanged: (v) => setState(() => _platform = v!),
+              ),
+            ],
+          ),
         ),
       ),
       actions: [

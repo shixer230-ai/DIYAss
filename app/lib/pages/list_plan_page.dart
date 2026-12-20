@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:liquid_glass_bottom_navbar_plus/liquid_glass_bottom_navbar_plus.dart';
 
 import '../theme/app_theme.dart';
 import '../utils/plan_tab_request.dart';
@@ -43,62 +42,34 @@ class _ListPlanPageState extends State<ListPlanPage>
     setState(() => _index = _tab.index);
   }
 
-  /// 从「我的」导入图片成功后，切到「整机方案」分段
+  /// 从「我的」导入图片或从「云方案」复制方案成功后，切到「整机方案」分段
   void _onPlanTabRequest() {
     if (!mounted) return;
-    _tab.animateTo(1);
+    _tab.animateTo(0);
   }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       body: SafeArea(
         bottom: false,
         child: Column(
           children: [
-            // 顶部胶囊分段：硬件清单 / 整机方案（与底部导航同款液态玻璃）
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-              child: GlassPressFeedback(
-                clipRadius: 24,
-                child: LiquidGlassBottomBar(
-                  items: const [
-                    LiquidGlassBarItem(label: '硬件清单'),
-                    LiquidGlassBarItem(label: '整机方案'),
-                  ],
-                  selectedIndex: _index,
-                  onDestinationSelected: (i) => _tab.animateTo(i),
-                  height: 48,
-                  margin: EdgeInsets.zero,
-                  applyBottomInset: false,
-                  theme: LiquidGlassBarTheme(
-                    iconColor: scheme.onSurfaceVariant,
-                    selectedIconColor: scheme.primary,
-                    labelStyle: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                    ),
-                    selectedLabelStyle: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
-                    pillColor: scheme.primary.withValues(alpha: 0.14),
-                    showLabels: true,
-                  ),
-                ),
-              ),
+            GlassSegmentedBar(
+              labels: const ['整机方案', '硬件清单'],
+              selectedIndex: _index,
+              onSelected: (i) => _tab.animateTo(i),
             ),
             Expanded(
               child: TabBarView(
                 controller: _tab,
                 physics: const NeverScrollableScrollPhysics(),
                 children: [
+                  BuildPlanPage(isActive: widget.isActive && _index == 0),
                   HardwareListPage(
-                    onOpenPlan: () => _tab.animateTo(1),
-                    isActive: widget.isActive && _index == 0,
+                    onOpenPlan: () => _tab.animateTo(0),
+                    isActive: widget.isActive && _index == 1,
                   ),
-                  BuildPlanPage(isActive: widget.isActive && _index == 1),
                 ],
               ),
             ),

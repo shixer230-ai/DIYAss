@@ -17,7 +17,6 @@ import '../storage/background_image_store.dart';
 import '../storage/build_plan_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_controller.dart';
-import '../utils/category_icons.dart';
 import '../utils/version_check.dart';
 import 'account_page.dart';
 import 'build_plan_page.dart' show kBuildSlots;
@@ -137,7 +136,7 @@ class ProfilePage extends StatelessWidget {
                 const SizedBox(width: 14),
                 Expanded(
                   child: InkWell(
-                    borderRadius: BorderRadius.circular(999),
+                    borderRadius: BorderRadius.circular(kPillRadius),
                     onTap: () => _editNickname(context),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(vertical: 4),
@@ -164,7 +163,7 @@ class ProfilePage extends StatelessWidget {
                                     const SizedBox(width: 6),
                                     Container(
                                       padding: const EdgeInsets.symmetric(
-                                          horizontal: 6, vertical: 1),
+                                          horizontal: 7, vertical: 2),
                                       decoration: BoxDecoration(
                                         gradient: const LinearGradient(
                                           colors: [
@@ -172,12 +171,12 @@ class ProfilePage extends StatelessWidget {
                                             Color(0xFFE91E63),
                                           ],
                                         ),
-                                        borderRadius: BorderRadius.circular(999),
+                                        borderRadius: BorderRadius.circular(kPillRadius),
                                       ),
-                                      child: const Text(
+                                      child: Text(
                                         'donator',
-                                        style: TextStyle(
-                                          fontSize: 11,
+                                        style: theme.textTheme.labelSmall
+                                            ?.copyWith(
                                           fontWeight: FontWeight.w700,
                                           color: Colors.white,
                                         ),
@@ -192,7 +191,7 @@ class ProfilePage extends StatelessWidget {
                           Text(
                             '点击修改昵称',
                             style: theme.textTheme.bodySmall?.copyWith(
-                              color: Colors.grey,
+                              color: theme.colorScheme.onSurfaceVariant,
                             ),
                           ),
                         ],
@@ -200,11 +199,15 @@ class ProfilePage extends StatelessWidget {
                     ),
                   ),
                 ),
-                const Icon(Icons.edit_outlined, size: 20, color: Colors.grey),
+                Icon(
+                  Icons.edit_outlined,
+                  size: 20,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
               ],
             ),
           ),
-          const Divider(height: 1),
+          const Divider(indent: 16, endIndent: 16),
           // 账号与云同步区域
           ListenableBuilder(
             listenable: AuthService.instance,
@@ -273,17 +276,27 @@ class ProfilePage extends StatelessWidget {
       onTap: () => _pickAvatar(context),
       child: Stack(
         children: [
-          CircleAvatar(
-            radius: 28,
-            backgroundColor: theme.colorScheme.primaryContainer,
-            backgroundImage: path == null ? null : FileImage(File(path)),
-            child: path == null
-                ? Icon(
-                    LucideIcons.user_round,
-                    size: 30,
-                    color: theme.colorScheme.onPrimaryContainer,
-                  )
-                : null,
+          Container(
+            padding: const EdgeInsets.all(2),
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: theme.colorScheme.primary.withValues(alpha: 0.35),
+                width: 1.5,
+              ),
+            ),
+            child: CircleAvatar(
+              radius: 27,
+              backgroundColor: theme.colorScheme.primaryContainer,
+              backgroundImage: path == null ? null : FileImage(File(path)),
+              child: path == null
+                  ? Icon(
+                      LucideIcons.user_round,
+                      size: 28,
+                      color: theme.colorScheme.onPrimaryContainer,
+                    )
+                  : null,
+            ),
           ),
           Positioned(
             right: 0,
@@ -321,12 +334,15 @@ class ProfilePage extends StatelessWidget {
             subtitle: Text(hasBg ? '已设置背景，点此更换' : '从手机相册选一张图片'),
             onTap: () => _pickBackground(context),
           ),
-          if (hasBg)
+          if (hasBg) ...[
+            const Divider(indent: 56, endIndent: 16),
             ListTile(
               leading: const Icon(LucideIcons.image_off),
               title: const Text('移除背景'),
               onTap: () => ThemeController.instance.clearBackground(),
             ),
+          ],
+          const Divider(indent: 56, endIndent: 16),
           SwitchListTile(
             secondary: const Icon(Icons.blur_on),
             title: const Text('背景模糊'),
@@ -414,6 +430,7 @@ class ProfilePage extends StatelessWidget {
             '跟随系统',
             '跟随手机系统的深浅色设置',
           ),
+          const Divider(indent: 56, endIndent: 16),
           _modeTile(
             theme,
             mode,
@@ -422,6 +439,7 @@ class ProfilePage extends StatelessWidget {
             '浅色',
             '一直使用浅色外观',
           ),
+          const Divider(indent: 56, endIndent: 16),
           _modeTile(
             theme,
             mode,
@@ -442,21 +460,23 @@ class ProfilePage extends StatelessWidget {
           ListTile(
             leading: const Icon(Icons.image_outlined),
             title: const Text('图片导入'),
-            subtitle: const Text('从电商截图识别硬件，一键生成整机方案'),
+            subtitle: const Text('识别电商截图生成整机方案'),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _importFromImage(context),
           ),
+          const Divider(indent: 56, endIndent: 16),
           ListTile(
             leading: const Icon(Icons.ios_share),
             title: const Text('导出配置单'),
-            subtitle: const Text('把整机方案生成文本，分享到微信 / 备忘录等'),
+            subtitle: const Text('生成纯文本分享到微信或备忘录'),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _exportConfig(context),
           ),
+          const Divider(indent: 56, endIndent: 16),
           ListTile(
             leading: const Icon(Icons.download),
             title: const Text('导入配置单'),
-            subtitle: const Text('粘贴「导出配置单」生成的文本，一键还原成方案'),
+            subtitle: const Text('粘贴导出的配置单文本还原方案'),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _importConfig(context),
           ),
@@ -539,47 +559,52 @@ class ProfilePage extends StatelessWidget {
       child: Column(
         children: [
           const _VersionTile(),
+          const Divider(indent: 56, endIndent: 16),
           ListTile(
             leading: const Icon(Icons.receipt_long_outlined),
             title: const Text('版本更新日志'),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _showVersionLog(context),
           ),
+          const Divider(indent: 56, endIndent: 16),
           ListTile(
-            leading: const Icon(Icons.favorite, color: Colors.pink),
+            leading: Icon(Icons.favorite, color: context.appColors.like),
             title: const Text('增加云服务额度'),
-            subtitle: const Text('捐赠支持后，增加 AI 分析、云方案等使用额度'),
+            subtitle: const Text('捐赠支持后，增加 AI 分析、云方案额度'),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _openDonate(context),
           ),
+          const Divider(indent: 56, endIndent: 16),
           ListenableBuilder(
             listenable: AuthService.instance,
             builder: (context, _) {
               final isDonator = AuthService.instance.isDonator;
+              final bonus = context.appColors.bonus;
               return ListTile(
                 leading: Icon(
                   isDonator
                       ? Icons.workspace_premium
                       : Icons.workspace_premium_outlined,
-                  color: isDonator ? Colors.amber : null,
+                  color: isDonator ? bonus : null,
                 ),
                 title: Text(isDonator ? 'donator 已开通' : '开通 donator'),
                 subtitle: Text(
                   isDonator
                       ? '感谢支持，专属标识、50 次 AI、5 次云方案已生效'
-                      : '捐赠后填订单号，自动开通专属标识与权益',
+                      : '捐赠后填订单号自动开通',
                 ),
                 trailing: isDonator
-                    ? const Icon(Icons.check_circle, color: Colors.amber)
+                    ? Icon(Icons.check_circle, color: bonus)
                     : const Icon(Icons.chevron_right),
                 onTap: isDonator ? null : () => _openDonator(context),
               );
             },
           ),
+          const Divider(indent: 56, endIndent: 16),
           ListTile(
             leading: const Icon(Icons.gavel_outlined),
             title: const Text('免责声明'),
-            subtitle: const Text('性价比分析、数据准确性、云服务与 AI 功能的说明'),
+            subtitle: const Text('分析结果、数据准确性与隐私说明'),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _openDisclaimer(context),
           ),
@@ -591,7 +616,7 @@ class ProfilePage extends StatelessWidget {
                   child: Text(
                     '© $kCredit',
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: Colors.grey,
+                      color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
                 ),
@@ -645,7 +670,6 @@ class ProfilePage extends StatelessWidget {
   }
 
   void _showVersionLog(BuildContext context) {
-    // 不再用弹窗，直接进入一个整页展示，阅读更舒服
     Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => const _VersionLogPage()),
@@ -707,35 +731,35 @@ class _DisclaimerPage extends StatelessWidget {
         padding: const EdgeInsets.all(16),
         children: [
           Text(
-            '使用本应用前，请阅读以下说明。',
-            style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+            '使用本应用前，请阅读以下说明',
+            style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
           const SizedBox(height: 16),
           _section(theme, '一、性价比分析', [
-            '本应用的性价比排行、六维雷达图、AI 分析、整机功耗估算等结果，均为基于算法与参考数据的估算，仅供参考，不构成任何购买建议或承诺。',
-            '请在购买前自行核实产品信息、价格与兼容性，独立做出判断。',
+            '本应用的性价比排行、六维雷达图、AI 分析、整机功耗估算等结果，均为基于算法与参考数据的估算，仅供参考，不构成任何购买建议或承诺',
+            '请在购买前自行核实产品信息、价格与兼容性，独立做出判断',
           ]),
           _section(theme, '二、数据准确性', [
-            '应用内的硬件型号、价格、跑分、功耗、规格等数据，来自公开资料整理与用户录入，可能存在误差或滞后。',
-            '价格会随市场波动，实际以购买平台展示为准；跑分与功耗为参考约值，随平台、驱动、测试环境不同会有差异。',
-            '应用不保证数据绝对准确、完整或实时，因数据偏差造成的任何损失，应用方不承担责任。',
+            '应用内的硬件型号、价格、跑分、功耗、规格等数据，来自公开资料整理与用户录入，可能存在误差或滞后',
+            '价格会随市场波动，实际以购买平台展示为准；跑分与功耗为参考约值，随平台、驱动、测试环境不同会有差异',
+            '应用不保证数据绝对准确、完整或实时，因数据偏差造成的任何损失，应用方不承担责任',
           ]),
           _section(theme, '三、云服务与 AI 功能', [
-            '账号云同步、AI 分析、donator 权益等功能，依赖云服务器与第三方服务（如 DeepSeek、爱发电等）。',
-            '受项目资金、维护成本、第三方政策等因素影响，上述功能可能随时调整、限流或停用，不构成持续提供的承诺。',
-            '若相关功能停用，本地已保存的数据（整机方案、硬件清单等）不会丢失，核心的本地功能仍可正常使用。',
+            '账号云同步、AI 分析、donator 权益等功能，依赖云服务器与第三方服务（如 DeepSeek、爱发电等）',
+            '受项目资金、维护成本、第三方政策等因素影响，上述功能可能随时调整、限流或停用，不构成持续提供的承诺',
+            '若相关功能停用，本地已保存的数据（整机方案、硬件清单等）不会丢失，核心的本地功能仍可正常使用',
           ]),
           _section(theme, '四、隐私与数据', [
-            '本应用以本地功能为主，硬件库浏览、整机方案、性价比分析、兼容性检测、配置单导入导出等均无需登录、无需联网。',
-            '图片导入在本地完成文字识别，原始图片不会上传；仅当本地识别信息不足时，才把识别出的文字（非图片）发送给云端 AI 做结构化解析。',
-            '账号功能需要邮箱（用于注册、登录与验证码），仅用于身份识别与云同步，不用于其他用途。',
-            '登录后，你可自愿将整机方案、自定义硬件项目上传到云端同步，头像也可上传到云端存储；未上传的数据只保存在本机。',
-            '开通 donator 需填写爱发电订单号用于核验，不涉及支付密码、银行卡等敏感信息。',
-            '本应用不收集通讯录、位置、短信等与功能无关的信息，也不会向第三方出售或共享你的数据。',
+            '本应用以本地功能为主，硬件库浏览、整机方案、性价比分析、兼容性检测、配置单导入导出等均无需登录、无需联网',
+            '图片导入在本地完成文字识别，原始图片不会上传；仅当本地识别信息不足时，才把识别出的文字（非图片）发送给云端 AI 做结构化解析',
+            '账号功能需要邮箱（用于注册、登录与验证码），仅用于身份识别与云同步，不用于其他用途',
+            '登录后，你可自愿将整机方案、自定义硬件项目上传到云端同步，头像也可上传到云端存储；未上传的数据只保存在本机',
+            '开通 donator 需填写爱发电订单号用于核验，不涉及支付密码、银行卡等敏感信息',
+            '本应用不收集通讯录、位置、短信等与功能无关的信息，也不会向第三方出售或共享你的数据',
           ]),
           _section(theme, '五、其他', [
-            '本应用为独立开发者项目，若因使用本应用产生任何直接或间接损失，应用方不承担法律责任。',
-            '最终解释权归开发者所有。',
+            '本应用为独立开发者项目，若因使用本应用产生任何直接或间接损失，应用方不承担法律责任',
+            '最终解释权归开发者所有',
           ]),
         ],
       ),
@@ -792,13 +816,7 @@ class _VersionLogPage extends StatelessWidget {
             for (final item in entry.items)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6, left: 4),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text('· '),
-                    Expanded(child: Text(item)),
-                  ],
-                ),
+                child: Text(item),
               ),
             const SizedBox(height: 20),
           ],
@@ -891,7 +909,7 @@ class _DonatorDialogState extends State<_DonatorDialog> {
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Text('捐赠后，在爱发电的订单记录里找到订单号，填到下面即可自动开通。'),
+          const Text('捐赠后在爱发电订单记录里找到订单号，填到下面即可自动开通'),
           const SizedBox(height: 12),
           TextField(
             controller: _c,
@@ -953,6 +971,8 @@ class _VersionTileState extends State<_VersionTile> {
     final latest = _latest;
     final hasUpdate =
         latest != null && VersionCheck.isNewer(latest, kAppVersion);
+    final theme = Theme.of(context);
+    final danger = context.appColors.danger;
     return ListTile(
       leading: const Icon(Icons.info_outline),
       title: const Text('版本'),
@@ -962,16 +982,15 @@ class _VersionTileState extends State<_VersionTile> {
         children: [
           if (hasUpdate)
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
               decoration: BoxDecoration(
-                color: Colors.red.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(999),
+                color: danger.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(kPillRadius),
               ),
-              child: const Text(
+              child: Text(
                 '有新版',
-                style: TextStyle(
-                  color: Colors.red,
-                  fontSize: 15,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: danger,
                   fontWeight: FontWeight.bold,
                 ),
               ),
@@ -1011,17 +1030,35 @@ class _ExportSheet extends StatelessWidget {
               child: ListView(
                 shrinkWrap: true,
                 children: [
-                  for (final plan in plans)
+                  for (var i = 0; i < plans.length; i++) ...[
+                    if (i > 0) const Divider(indent: 40),
                     ListTile(
                       contentPadding: EdgeInsets.zero,
-                      leading: const CategoryBadge(category: '整机方案'),
-                      title: Text(_planName(plan)),
-                      subtitle: Text(
-                        '${plan.filledCount} 件 · ¥${_fmt(plan.total)}',
+                      leading: Icon(
+                        Icons.folder,
+                        color: theme.colorScheme.primary,
+                        size: 26,
                       ),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () => Navigator.pop(context, plan),
+                      title: Text(_planName(plans[i])),
+                      subtitle: Text('${plans[i].filledCount} 件'),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '¥${_fmt(plans[i].total)}',
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              color: theme.colorScheme.primary,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          const Icon(Icons.chevron_right),
+                        ],
+                      ),
+                      onTap: () => Navigator.pop(context, plans[i]),
                     ),
+                  ],
                 ],
               ),
             ),

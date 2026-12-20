@@ -26,7 +26,7 @@ class HardwareSpec {
   });
 
   /// 紧凑规格摘要，用于「加入清单」时的参数备注
-  String summary() => specs.map((e) => e.value).take(4).join(' · ');
+  String summary() => specs.map((e) => e.value).take(4).join(' / ');
 
   factory HardwareSpec.fromJson(Map<String, dynamic> json) {
     return HardwareSpec(
