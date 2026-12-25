@@ -70,6 +70,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
   final _chatStore = AgentChatStore();
   final _latestUserKey = GlobalKey();
   late final AnimationController _tweaksCtrl;
+  late final AnimationController _moreMenuCtrl;
   late final AnimationController _historyCtrl;
   late final CurvedAnimation _historyMotion;
 
@@ -92,6 +93,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
   bool _syncingHistory = false;
   bool _enableAiExplain = false;
   bool _tweaksExpanded = false;
+  bool _moreMenuOpen = false;
   bool _historyOpen = false;
   bool _initialSubmitted = false;
 
@@ -111,6 +113,15 @@ class _BuildAgentPageState extends State<BuildAgentPage>
       vsync: this,
       duration: const Duration(milliseconds: 280),
       reverseDuration: const Duration(milliseconds: 180),
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.dismissed && mounted) {
+          setState(() {});
+        }
+      });
+    _moreMenuCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 240),
+      reverseDuration: const Duration(milliseconds: 160),
     )..addStatusListener((status) {
         if (status == AnimationStatus.dismissed && mounted) {
           setState(() {});
@@ -138,6 +149,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     AuthService.instance.removeListener(_onAuthChanged);
     _historyMotion.dispose();
     _historyCtrl.dispose();
+    _moreMenuCtrl.dispose();
     _tweaksCtrl.dispose();
     _input.dispose();
     _scroll.dispose();
@@ -162,6 +174,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
 
   void _setTweaksExpanded(bool open, {bool instant = false}) {
     if (_tweaksExpanded == open && !instant) return;
+    if (open) _setMoreMenuOpen(false, instant: true);
     setState(() => _tweaksExpanded = open);
     if (instant) {
       _tweaksCtrl.value = open ? 1.0 : 0.0;
@@ -172,10 +185,27 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     }
   }
 
+  void _setMoreMenuOpen(bool open, {bool instant = false}) {
+    if (_moreMenuOpen == open && !instant) return;
+    if (open) {
+      FocusScope.of(context).unfocus();
+      _setTweaksExpanded(false, instant: true);
+    }
+    setState(() => _moreMenuOpen = open);
+    if (instant) {
+      _moreMenuCtrl.value = open ? 1.0 : 0.0;
+    } else if (open) {
+      _moreMenuCtrl.forward();
+    } else {
+      _moreMenuCtrl.reverse();
+    }
+  }
+
   void _setHistoryOpen(bool open) {
     if (open) {
       FocusScope.of(context).unfocus();
       _setTweaksExpanded(false, instant: true);
+      _setMoreMenuOpen(false, instant: true);
       if (widget.gateway == null &&
           AuthService.instance.isLoggedIn &&
           !_syncingHistory) {
@@ -411,6 +441,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     if (text.isEmpty || _running) return;
 
     FocusScope.of(context).unfocus();
+    _setMoreMenuOpen(false, instant: true);
     _input.clear();
 
     if (_loadingLib || _controller == null) {
@@ -715,7 +746,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     final bottomPad = MediaQuery.paddingOf(context).bottom;
     final topChromeClearance =
         topPad + kToolbarHeight + (hasMultiPlans ? 66.0 : 0.0);
-    final bottomChromeClearance = bottomPad + 64.0;
+    final bottomChromeClearance = bottomPad + 80.0;
 
     final mainScaffold = Scaffold(
       body: Stack(
@@ -811,37 +842,22 @@ class _BuildAgentPageState extends State<BuildAgentPage>
                         ),
                         if (_messages.isNotEmpty && !_running)
                           IconButton(
-                            onPressed: _startNewChat,
+                            onPressed: () {
+                              _setMoreMenuOpen(false, instant: true);
+                              _startNewChat();
+                            },
                             tooltip: '新对话',
                             icon: const Icon(Icons.add_comment_outlined),
                           ),
-                        PopupMenuButton<String>(
+                        IconButton(
+                          onPressed: () => _setMoreMenuOpen(!_moreMenuOpen),
                           tooltip: '更多',
-                          onSelected: (v) {
-                            if (v == 'toggle_explain') {
-                              setState(
-                                () => _enableAiExplain = !_enableAiExplain,
-                              );
-                              _snack(
-                                _enableAiExplain ? '已开启 AI 深度解说' : '已切回精简解说',
-                              );
-                            } else if (v == 'sync_history') {
-                              _syncHistoryFromCloud(silent: false);
-                            }
-                          },
-                          itemBuilder: (_) => [
-                            CheckedPopupMenuItem<String>(
-                              value: 'toggle_explain',
-                              checked: _enableAiExplain,
-                              child: const Text('开启 AI 深度解说'),
-                            ),
-                            if (AuthService.instance.isLoggedIn)
-                              PopupMenuItem<String>(
-                                value: 'sync_history',
-                                enabled: !_syncingHistory,
-                                child: Text(_syncingHistory ? '同步中…' : '同步云端对话'),
-                              ),
-                          ],
+                          icon: Icon(
+                            Icons.more_vert_rounded,
+                            color: _moreMenuOpen
+                                ? theme.colorScheme.primary
+                                : null,
+                          ),
                         ),
                       ],
                     ),
@@ -873,13 +889,16 @@ class _BuildAgentPageState extends State<BuildAgentPage>
             Positioned(
               left: 14,
               bottom: bottomChromeClearance + 4,
-              child: _QuickTweaksPopover(
-                animation: _tweaksCtrl,
-                commands: _quickFollowUps,
-                onSelect: (cmd) {
-                  _setTweaksExpanded(false);
-                  _submit(cmd);
-                },
+              child: IgnorePointer(
+                ignoring: !_tweaksExpanded,
+                child: _QuickTweaksPopover(
+                  animation: _tweaksCtrl,
+                  commands: _quickFollowUps,
+                  onSelect: (cmd) {
+                    _setTweaksExpanded(false);
+                    _submit(cmd);
+                  },
+                ),
               ),
             ),
           ],
@@ -892,6 +911,35 @@ class _BuildAgentPageState extends State<BuildAgentPage>
               child: _composer(theme, hasPlan: latestMsg != null && !_running),
             ),
           ),
+          if (_moreMenuOpen || !_moreMenuCtrl.isDismissed) ...[
+            if (_moreMenuOpen)
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onTap: () => _setMoreMenuOpen(false),
+                ),
+              ),
+            Positioned(
+              top: topPad + kToolbarHeight - 2,
+              right: 14,
+              child: IgnorePointer(
+                ignoring: !_moreMenuOpen,
+                child: _AgentMoreMenuPopover(
+                  animation: _moreMenuCtrl,
+                  enableAiExplain: _enableAiExplain,
+                  isLoggedIn: AuthService.instance.isLoggedIn,
+                  syncingHistory: _syncingHistory,
+                  onToggleExplain: () {
+                    setState(() => _enableAiExplain = !_enableAiExplain);
+                  },
+                  onSyncHistory: () {
+                    _setMoreMenuOpen(false);
+                    _syncHistoryFromCloud(silent: false);
+                  },
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -899,10 +947,18 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     final showDrawer = _historyOpen || !_historyCtrl.isDismissed;
 
     // 始终保持恒定根子树结构（PopScope → AnimatedBuilder → Stack），避免开关历史抽屉时卸载重建 mainScaffold
+    final hasOverlayOpen = _historyOpen || _moreMenuOpen || _tweaksExpanded;
     return PopScope(
-      canPop: !_historyOpen,
+      canPop: !hasOverlayOpen,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _historyOpen) _setHistoryOpen(false);
+        if (didPop) return;
+        if (_moreMenuOpen) {
+          _setMoreMenuOpen(false);
+        } else if (_tweaksExpanded) {
+          _setTweaksExpanded(false);
+        } else if (_historyOpen) {
+          _setHistoryOpen(false);
+        }
       },
       child: AnimatedBuilder(
         animation: _historyCtrl,
@@ -1991,87 +2047,374 @@ class _BuildAgentPageState extends State<BuildAgentPage>
   Widget _composer(ThemeData theme, {required bool hasPlan}) {
     final scheme = theme.colorScheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
-      child: GlassSurface(
-          radius: kPillRadius,
-          child: Row(
-            children: [
-              if (hasPlan)
+      padding: const EdgeInsets.fromLTRB(14, 4, 14, 6),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          GlassSurface(
+            radius: kPillRadius,
+            child: Row(
+              children: [
+                if (hasPlan)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 4),
+                    child: IconButton(
+                      onPressed: () => _setTweaksExpanded(!_tweaksExpanded),
+                      tooltip: _tweaksExpanded ? '收起快捷微调' : '快捷微调',
+                      padding: EdgeInsets.zero,
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                        minWidth: 38,
+                        minHeight: 38,
+                      ),
+                      icon: AnimatedRotation(
+                        turns: _tweaksExpanded ? 0.25 : 0.0,
+                        duration: const Duration(milliseconds: 220),
+                        curve: kGlassMotionCurve,
+                        child: AnimatedSwitcher(
+                          duration: const Duration(milliseconds: 180),
+                          child: Icon(
+                            _tweaksExpanded
+                                ? Icons.close_rounded
+                                : Icons.tune_rounded,
+                            key: ValueKey(_tweaksExpanded),
+                            size: 19,
+                            color: _tweaksExpanded
+                                ? scheme.primary
+                                : scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                else
+                  const SizedBox(width: 16),
+                Expanded(
+                  child: TextField(
+                    controller: _input,
+                    minLines: 1,
+                    maxLines: 3,
+                    textInputAction: TextInputAction.send,
+                    onTap: () {
+                      if (_tweaksExpanded) _setTweaksExpanded(false);
+                      if (_moreMenuOpen) _setMoreMenuOpen(false);
+                    },
+                    onSubmitted: (_) => _submit(),
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      filled: false,
+                      contentPadding: EdgeInsets.symmetric(vertical: 9),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
                 Padding(
-                  padding: const EdgeInsets.only(left: 4),
+                  padding: const EdgeInsets.only(right: 4),
                   child: IconButton(
-                    onPressed: () => _setTweaksExpanded(!_tweaksExpanded),
-                    tooltip: _tweaksExpanded ? '收起快捷微调' : '快捷微调',
+                    onPressed: _running ? null : () => _submit(),
+                    tooltip: '发送',
                     padding: EdgeInsets.zero,
                     visualDensity: VisualDensity.compact,
                     constraints: const BoxConstraints(
                       minWidth: 38,
                       minHeight: 38,
                     ),
-                    icon: AnimatedRotation(
-                      turns: _tweaksExpanded ? 0.25 : 0.0,
-                      duration: const Duration(milliseconds: 220),
-                      curve: kGlassMotionCurve,
-                      child: AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 180),
-                        child: Icon(
-                          _tweaksExpanded
-                              ? Icons.close_rounded
-                              : Icons.tune_rounded,
-                          key: ValueKey(_tweaksExpanded),
-                          size: 19,
-                          color: _tweaksExpanded
-                              ? scheme.primary
-                              : scheme.onSurfaceVariant,
-                        ),
-                      ),
+                    icon: Icon(
+                      Icons.arrow_upward_rounded,
+                      size: 20,
+                      color: _running
+                          ? scheme.onSurfaceVariant.withValues(alpha: 0.4)
+                          : scheme.primary,
                     ),
                   ),
-                )
-              else
-                const SizedBox(width: 16),
-              Expanded(
-                child: TextField(
-                  controller: _input,
-                  minLines: 1,
-                  maxLines: 3,
-                  textInputAction: TextInputAction.send,
-                  onTap: () {
-                    if (_tweaksExpanded) _setTweaksExpanded(false);
-                  },
-                  onSubmitted: (_) => _submit(),
-                  decoration: const InputDecoration(
-                    isDense: true,
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    filled: false,
-                    contentPadding: EdgeInsets.symmetric(vertical: 9),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 5),
+          Text(
+            'AI 生成内容仅供参考',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: scheme.onSurfaceVariant.withValues(alpha: 0.65),
+              letterSpacing: 0.2,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 锚定在右上角更多按钮下方的液态玻璃浮层菜单，与全站玻璃质感及展开动效一致
+class _AgentMoreMenuPopover extends StatefulWidget {
+  const _AgentMoreMenuPopover({
+    required this.animation,
+    required this.enableAiExplain,
+    required this.isLoggedIn,
+    required this.syncingHistory,
+    required this.onToggleExplain,
+    required this.onSyncHistory,
+  });
+
+  final Animation<double> animation;
+  final bool enableAiExplain;
+  final bool isLoggedIn;
+  final bool syncingHistory;
+  final VoidCallback onToggleExplain;
+  final VoidCallback onSyncHistory;
+
+  @override
+  State<_AgentMoreMenuPopover> createState() => _AgentMoreMenuPopoverState();
+}
+
+class _AgentMoreMenuPopoverState extends State<_AgentMoreMenuPopover> {
+  late CurvedAnimation _motion;
+  late CurvedAnimation _fade;
+
+  @override
+  void initState() {
+    super.initState();
+    _bind();
+  }
+
+  void _bind() {
+    _motion = CurvedAnimation(
+      parent: widget.animation,
+      curve: kGlassMotionCurve,
+      reverseCurve: kGlassReverseCurve,
+    );
+    _fade = CurvedAnimation(
+      parent: widget.animation,
+      curve: const Interval(0.0, 0.55, curve: Curves.easeOut),
+      reverseCurve: const Interval(0.25, 1.0, curve: Curves.easeIn),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _AgentMoreMenuPopover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _motion.dispose();
+      _fade.dispose();
+      _bind();
+    }
+  }
+
+  @override
+  void dispose() {
+    _motion.dispose();
+    _fade.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final blurEnabled = !GlassTransitionScope.isTransitioningOf(context);
+
+    return AnimatedBuilder(
+      animation: widget.animation,
+      builder: (context, child) {
+        final t = _motion.value.clamp(0.0, 1.0);
+        final scale = lerpDouble(0.86, 1.0, t)!;
+        final dy = lerpDouble(-8.0, 0.0, t)!;
+        return Opacity(
+          opacity: _fade.value.clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset(0, dy),
+            child: Transform.scale(
+              alignment: Alignment.topRight,
+              scale: scale,
+              child: child,
+            ),
+          ),
+        );
+      },
+      child: SizedBox(
+        width: 224,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(kCardRadius),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.34 : 0.08),
+                blurRadius: 22,
+                offset: const Offset(0, 8),
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(kCardRadius),
+            child: BackdropFilter(
+              enabled: blurEnabled,
+              filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(kCardRadius),
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      scheme.surface.withValues(alpha: isDark ? 0.78 : 0.86),
+                      scheme.surface.withValues(alpha: isDark ? 0.64 : 0.74),
+                    ],
+                  ),
+                ),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(kCardRadius),
+                    border: Border.all(
+                      color: isDark
+                          ? Colors.white.withValues(alpha: 0.16)
+                          : Colors.white.withValues(alpha: 0.82),
+                      width: 0.75,
+                    ),
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: const [0.0, 0.38],
+                      colors: [
+                        Colors.white.withValues(alpha: isDark ? 0.08 : 0.34),
+                        Colors.white.withValues(alpha: 0),
+                      ],
+                    ),
+                  ),
+                  child: Material(
+                    type: MaterialType.transparency,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _menuRow(
+                          theme: theme,
+                          scheme: scheme,
+                          icon: Icons.auto_awesome_outlined,
+                          iconColor: widget.enableAiExplain
+                              ? scheme.primary
+                              : scheme.onSurfaceVariant,
+                          label: 'AI 深度解说',
+                          trailing: _glassTogglePill(
+                            scheme: scheme,
+                            value: widget.enableAiExplain,
+                          ),
+                          onTap: widget.onToggleExplain,
+                        ),
+                        if (widget.isLoggedIn) ...[
+                          Divider(
+                            height: 0.5,
+                            thickness: 0.5,
+                            indent: 14,
+                            endIndent: 14,
+                            color: scheme.outlineVariant.withValues(alpha: 0.36),
+                          ),
+                          _menuRow(
+                            theme: theme,
+                            scheme: scheme,
+                            icon: Icons.cloud_sync_outlined,
+                            iconColor: widget.syncingHistory
+                                ? scheme.onSurfaceVariant.withValues(alpha: 0.45)
+                                : scheme.onSurfaceVariant,
+                            label: widget.syncingHistory ? '同步中…' : '同步云端对话',
+                            enabled: !widget.syncingHistory,
+                            onTap: widget.onSyncHistory,
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
                 ),
               ),
-              const SizedBox(width: 4),
-              Padding(
-                padding: const EdgeInsets.only(right: 4),
-                child: IconButton(
-                  onPressed: _running ? null : () => _submit(),
-                  tooltip: '发送',
-                  padding: EdgeInsets.zero,
-                  visualDensity: VisualDensity.compact,
-                  constraints: const BoxConstraints(
-                    minWidth: 38,
-                    minHeight: 38,
-                  ),
-                  icon: Icon(
-                    Icons.arrow_upward_rounded,
-                    size: 20,
-                    color: _running
-                        ? scheme.onSurfaceVariant.withValues(alpha: 0.4)
-                        : scheme.primary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _menuRow({
+    required ThemeData theme,
+    required ColorScheme scheme,
+    required IconData icon,
+    required Color iconColor,
+    required String label,
+    Widget? trailing,
+    bool enabled = true,
+    required VoidCallback onTap,
+  }) {
+    return GlassPressFeedback(
+      clipRadius: kCardRadius,
+      child: InkWell(
+        splashFactory: NoSplash.splashFactory,
+        highlightColor: Colors.transparent,
+        onTap: enabled ? onTap : null,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 48),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
+            child: Row(
+              children: [
+                Icon(icon, size: 18, color: iconColor),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w500,
+                      color: enabled
+                          ? scheme.onSurface
+                          : scheme.onSurfaceVariant.withValues(alpha: 0.5),
+                    ),
                   ),
                 ),
-              ),
-          ],
+                if (trailing != null) ...[
+                  const SizedBox(width: 10),
+                  trailing,
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _glassTogglePill({
+    required ColorScheme scheme,
+    required bool value,
+  }) {
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      curve: kGlassMotionCurve,
+      width: 36,
+      height: 20,
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(kPillRadius),
+        color: value
+            ? scheme.primary
+            : scheme.outlineVariant.withValues(alpha: 0.45),
+      ),
+      child: AnimatedAlign(
+        duration: const Duration(milliseconds: 220),
+        curve: kGlassMotionCurve,
+        alignment: value ? Alignment.centerRight : Alignment.centerLeft,
+        child: Container(
+          width: 14,
+          height: 14,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: value ? scheme.onPrimary : scheme.surface,
+          ),
         ),
       ),
     );

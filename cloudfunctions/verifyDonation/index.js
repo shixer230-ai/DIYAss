@@ -19,6 +19,50 @@ function getUid() {
   }
 }
 
+function parseDocRow(res) {
+  if (!res || res.data == null) return null;
+  if (Array.isArray(res.data)) return res.data[0] || null;
+  if (typeof res.data === 'object') return res.data;
+  return null;
+}
+
+function isDisabledFlag(v) {
+  return v === false || v === 0 || (typeof v === 'string' && v.trim().toLowerCase() === 'false');
+}
+
+// 检查该账号是否已被显式停用 donator（deny-takes-precedence，防止旧订单号覆盖撤销状态）
+async function checkDonatorRevoked(db, uid) {
+  try {
+    const byId = await db.collection('donators').doc(uid).get();
+    const row = parseDocRow(byId);
+    if (row && isDisabledFlag(row.enabled)) {
+      return { revoked: true, error: null };
+    }
+  } catch (e) {
+    const msg = String((e && e.message) || e || '');
+    if (!/not\s*exist|404/i.test(msg)) {
+      return { revoked: false, error: '校验账号状态失败，请稍后重试' };
+    }
+  }
+
+  try {
+    const byUid = await db.collection('donators').where({ uid }).limit(20).get();
+    const rows = Array.isArray(byUid && byUid.data) ? byUid.data : [];
+    for (const row of rows) {
+      if (row && isDisabledFlag(row.enabled)) {
+        return { revoked: true, error: null };
+      }
+    }
+  } catch (e) {
+    const msg = String((e && e.message) || e || '');
+    if (!/not\s*exist|404/i.test(msg)) {
+      return { revoked: false, error: '校验账号状态失败，请稍后重试' };
+    }
+  }
+
+  return { revoked: false, error: null };
+}
+
 // 调爱发电订单查询 API（按订单号查单）
 // 签名：md5(token + 'params' + paramsJson + 'ts' + ts + 'user_id' + userId)
 function queryAfdianOrder(userId, token, orderNo) {
@@ -82,16 +126,34 @@ exports.main = async (event, context) => {
 
   const db = app.database();
 
+  // 先检查账号是否已被人工停用 donator，防止通过重提订单号绕过撤销
+  const revokeCheck = await checkDonatorRevoked(db, uid);
+  if (revokeCheck.error) {
+    return { error: revokeCheck.error };
+  }
+  if (revokeCheck.revoked) {
+    return { error: '该账号 donator 权益已被停用' };
+  }
+
   // 防重复：同一个订单号只能给一个账号开通
   try {
     const used = await db.collection('donations').doc(no).get();
-    const row = used && used.data && used.data[0];
+    const row = parseDocRow(used);
     if (row) {
-      if (row.uid === uid) return { ok: true, already: true };
+      if (row.uid === uid) {
+        // 同一账号重复提交已核验订单号且未被停用时，确保 donators 标准文档存在
+        try {
+          await db.collection('donators').doc(uid).set({ uid, enabled: true });
+        } catch (_) {}
+        return { ok: true, already: true, isDonator: true };
+      }
       return { error: '这个订单号已被其他账号使用' };
     }
   } catch (e) {
-    // 查询失败不阻断，继续查爱发电
+    const msg = String((e && e.message) || e || '');
+    if (!/not\s*exist|404/i.test(msg)) {
+      return { error: '订单核验服务暂不可用，请稍后重试' };
+    }
   }
 
   // 查爱发电订单，确认已付款
@@ -126,7 +188,7 @@ exports.main = async (event, context) => {
   try {
     await db.collection('donations').doc(no).set({ uid, orderNo: no, time: Date.now() });
     await db.collection('donators').doc(uid).set({ uid, enabled: true });
-    return { ok: true };
+    return { ok: true, isDonator: true };
   } catch (e) {
     return { error: '开通失败，请重试' };
   }

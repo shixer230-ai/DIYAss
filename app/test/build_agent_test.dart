@@ -543,6 +543,33 @@ void main() {
       expect(find.textContaining('30 万'), findsOneWidget);
     });
 
+    testWidgets('右上角更多菜单采用液态玻璃浮层而非原生 PopupMenu，且展示 AI 生成仅供参考提示', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLightTheme(transparentBackground: false),
+          home: BuildAgentPage(gateway: _FakeGateway()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(PopupMenuButton<String>), findsNothing);
+      expect(find.text('AI 生成内容仅供参考'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('更多'));
+      await tester.pumpAndSettle();
+      expect(find.text('AI 深度解说'), findsOneWidget);
+
+      await tester.tap(find.text('AI 深度解说'));
+      await tester.pumpAndSettle();
+      expect(find.text('AI 深度解说'), findsOneWidget);
+
+      // 点击浮层外收起菜单
+      await tester.tapAt(const Offset(24, 240));
+      await tester.pumpAndSettle();
+      expect(find.text('AI 深度解说'), findsNothing);
+    });
+
     test('computePlanDiff 准确识别配件替换、新增、移除、改价与总价变动', () {
       final before = BuildPlan(
         id: 'p1',

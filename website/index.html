@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>DIYAss · 丝滑装机，一键搞定</title>
-  <meta name="description" content="DIYAss 是一款免费开源的 Android 装机方案生成与分析工具：自动生成整机方案、兼容性检查、六维雷达图、性价比排行与 AI 分析">
+  <title>DIYAss 5.0 丝滑装机，和 AI 聊着配电脑</title>
+  <meta name="description" content="DIYAss 5.0 免费开源 Android 装机助手：新增对话式 AI 装机、配置改动记录、DDR4/DDR5 行情联动、DIYAss-2.0 双六维雷达图、兼容性检查与液态玻璃全新动效">
   <meta name="theme-color" content="#f8fafc">
   <link rel="icon" type="image/png" href="/diyass-icon.png">
   <script>document.documentElement.classList.add('js');</script>
@@ -257,7 +257,7 @@
     .product-heading small { display: block; color: var(--color-muted); font-size: 10px; }
     .product-heading strong { display: block; margin-top: 3px; color: var(--color-heading); font-size: 18px; }
     .product-total { padding: 5px 12px; border-radius: 999px; color: var(--color-brand-strong); background: var(--blue-50); font-size: 18px; font-weight: 750; letter-spacing: -0.04em; }
-    .compat-banner { display: flex; align-items: center; gap: 9px; margin-top: 18px; padding: 10px 14px; border: 1px solid oklch(0.63 0.14 75 / 20%); border-radius: 999px; color: var(--amber-600); background: oklch(0.97 0.03 90); font-size: 10px; }
+    .compat-banner { display: flex; align-items: center; gap: 9px; margin-top: 18px; padding: 10px 14px; border: 1px solid oklch(0.58 0.14 155 / 22%); border-radius: 999px; color: var(--green-600); background: oklch(0.97 0.025 155); font-size: 10px; }
     .compat-banner svg { width: 15px; height: 15px; flex-shrink: 0; }
     .parts-list { display: grid; gap: 11px; margin-top: 16px; }
     .part-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 8px 9px; border: 1px solid var(--slate-200); border-radius: 999px; background: var(--white); }
@@ -433,6 +433,45 @@
     .benchmark-option { padding: 15px; border: 1px solid var(--color-border); border-radius: 16px; background: var(--slate-50); }
     .benchmark-option small { display: block; color: var(--color-muted); font-size: 10px; }
     .benchmark-option strong { display: block; margin-top: 4px; color: var(--color-heading); font-size: 13px; }
+
+    /* AI Agent showcase (5.0.0) */
+    .agent-stage { position: relative; padding: 28px; }
+    .agent-stage::before {
+      content: ""; position: absolute; inset: 0; border: 1px solid var(--color-border);
+      border-radius: var(--radius-lg);
+      background: radial-gradient(circle at 86% 14%, var(--blue-100), transparent 48%), var(--white);
+    }
+    .agent-card {
+      position: relative; z-index: 1; padding: 22px; border: 1px solid var(--color-border);
+      border-radius: 24px; background: oklch(1 0 0 / 92%); box-shadow: var(--shadow-lg);
+      backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    }
+    .agent-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--slate-100); }
+    .agent-brand { display: inline-flex; align-items: center; gap: 8px; color: var(--color-heading); font-size: 14px; font-weight: 700; }
+    .agent-brand svg { width: 17px; height: 17px; color: var(--color-brand); }
+    .agent-quota { padding: 4px 10px; border-radius: 999px; color: var(--color-brand-strong); background: var(--blue-50); font-size: 11px; font-weight: 650; }
+    .agent-stream { display: grid; gap: 12px; margin-top: 16px; }
+    .agent-msg-user {
+      justify-self: end; max-width: 82%; padding: 9px 14px;
+      border-radius: 16px 16px 5px 16px; color: var(--white); background: var(--color-brand);
+      font-size: 13px; font-weight: 500;
+    }
+    .agent-msg-ai { color: var(--color-body); font-size: 13px; line-height: 1.65; }
+    .agent-plan-box {
+      padding: 15px 16px; border: 1px solid var(--color-border); border-radius: 18px;
+      background: var(--slate-50);
+    }
+    .agent-plan-top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+    .agent-plan-top strong { color: var(--color-heading); font-size: 14px; font-weight: 700; }
+    .agent-plan-top b { color: var(--color-brand-strong); font-size: 17px; font-weight: 750; letter-spacing: -0.03em; }
+    .agent-diff-list { display: grid; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--slate-200); font-size: 12px; }
+    .agent-diff-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .agent-diff-row span { color: var(--color-body); }
+    .agent-diff-row s { color: var(--slate-500); margin-right: 4px; }
+    .agent-diff-save { color: var(--green-600); font-style: normal; font-weight: 700; white-space: nowrap; }
+    .agent-diff-up { color: var(--color-brand-strong); font-style: normal; font-weight: 700; white-space: nowrap; }
+    .agent-note { margin-top: 12px; color: var(--slate-500); font-size: 11px; text-align: center; }
+
     @media (max-width: 800px) {
       .experience-section { min-height: 0; }
       .experience-grid { grid-template-columns: 1fr; gap: 46px; }
@@ -542,7 +581,7 @@
       .feature-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .showcase-grid, .ranking-grid, .radar-grid { grid-template-columns: 1fr; gap: 48px; }
       .showcase-copy { max-width: 650px; }
-      .screenshot-stage { width: min(100%, 580px); margin-inline: auto; }
+      .screenshot-stage, .agent-stage { width: min(100%, 580px); margin-inline: auto; }
       .radar-copy { max-width: 650px; }
       .radar-stage { width: min(100%, 620px); margin-inline: auto; }
       .ranking-copy { order: -1; max-width: 650px; }
@@ -582,6 +621,9 @@
       .feature-card { min-height: 0; padding: 24px; }
       .feature-card h3 { margin-top: 18px; }
       .screenshot-stage { padding: 22px; }
+      .agent-stage { padding: 16px; }
+      .agent-card { padding: 16px; border-radius: 20px; }
+      .agent-diff-row { flex-direction: column; align-items: flex-start; gap: 2px; }
       .desktop-shot { border-width: 5px; border-radius: 14px; }
       .shot-caption { right: 4px; bottom: 8px; }
       .radar-points { margin-top: 24px; }
@@ -630,6 +672,7 @@
         <span class="brand-name">DIYAss</span>
       </a>
       <div class="nav-links" id="primary-nav" data-open="false">
+        <a href="#ai-agent">AI 装机</a>
         <a href="#features">功能特色</a>
         <a href="#compatibility">兼容检查</a>
         <a href="#radar">雷达分析</a>
@@ -657,13 +700,13 @@
       </div>
       <div class="container hero-grid">
         <div class="hero-copy reveal">
-          <div class="eyebrow"><span class="eyebrow-dot"></span>免费开源的 Android 装机助手</div>
+          <div class="eyebrow"><span class="eyebrow-dot"></span>v5.0.0 正式发布 免费开源 Android 装机助手</div>
           <h1>DIYAss</h1>
-          <div class="hero-tagline">丝滑装机，一键搞定</div>
-          <p class="hero-description">从选件、兼容性检查到性能分析，把复杂的硬件参数变成清晰的选择，让每一个装机方案都更省心、更可靠</p>
+          <div class="hero-tagline">丝滑装机，和 AI 聊着把电脑配好</div>
+          <p class="hero-description">一句话说出预算和用途，结合本地硬件库、DDR4 / DDR5 近期行情与双六维雷达图循环验证，从选件、查兼容到追问微调与改动记录一目了然</p>
           <div class="button-row">
             <a class="button button-primary" href="https://github.com/shixer230-ai/DIYAss/releases/latest" target="_blank" rel="noopener noreferrer">
-              下载 Android 版
+              下载 Android 5.0.0
               <svg class="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
             </a>
             <a class="button button-secondary" href="https://github.com/shixer230-ai/DIYAss" target="_blank" rel="noopener noreferrer">
@@ -673,19 +716,20 @@
           </div>
           <div class="hero-notes" aria-label="产品特点">
             <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>完全免费</span>
-            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>数据本地保存</span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>对话式 AI 装机</span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>核心功能离线可用</span>
           </div>
         </div>
 
         <div class="hero-visual reveal" aria-label="DIYAss Android 装机方案功能示意">
           <div class="float-card float-speed" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>
-            <div><small>方案生成</small><strong>快速，更省心</strong></div>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 1.5 4.5L18 9l-4.5 1.5L12 15l-1.5-4.5L6 9l4.5-1.5L12 3Z"/></svg>
+            <div><small>AI 装机 5.0</small><strong>边聊边配单</strong></div>
           </div>
           <div class="product-window">
             <div class="window-bar">
               <span class="window-dot"></span><span class="window-dot"></span><span class="window-dot"></span>
-              <span class="window-title">DIYAss · 我的装机方案</span><span class="window-status">已保存</span>
+              <span class="window-title">DIYAss 5.0 我的装机方案</span><span class="window-status">已验证</span>
             </div>
             <div class="product-body">
               <div class="product-sidebar" aria-hidden="true">
@@ -695,20 +739,20 @@
                 <span class="side-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
               </div>
               <div class="product-main">
-                <div class="product-heading"><div><small>当前方案</small><strong>主流游戏主机</strong></div><div class="product-total">¥ 4,017</div></div>
-                <div class="compat-banner"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 18H2L12 3Z"/><path d="M12 9v4M12 17h.01"/></svg>已发现 1 项兼容性问题，点击查看详情</div>
+                <div class="product-heading"><div><small>AI 推荐方案</small><strong>2K 游戏均衡主机</strong></div><div class="product-total">¥ 6,020</div></div>
+                <div class="compat-banner"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v6c0 5 3.4 8 8 9 4.6-1 8-4 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></svg>3A 能力超同价参考 +12%，兼容与供电通过</div>
                 <div class="parts-list">
-                  <div class="part-row"><span class="part-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg></span><div class="part-name"><small>CPU</small><span>AMD 锐龙 7 5700X</span></div><span class="part-price">¥ 899</span></div>
-                  <div class="part-row"><span class="part-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h4v6H7zM15 9h2M15 13h2"/></svg></span><div class="part-name"><small>显卡</small><span>RX 9060 XT 8G</span></div><span class="part-price">¥ 2,699</span></div>
-                  <div class="part-row"><span class="part-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 7h6M9 11h6M9 15h3"/></svg></span><div class="part-name"><small>主板</small><span>B85M-G · 华硕</span></div><span class="part-price">¥ 299</span></div>
-                  <div class="part-row"><span class="part-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3c4 4 7 6.5 7 11a7 7 0 1 1-14 0c0-4.5 3-7 7-11Z"/><path d="M9 15a3 3 0 0 0 3 3"/></svg></span><div class="part-name"><small>散热</small><span>RL500 ARGB · 天极风</span></div><span class="part-price">¥ 120</span></div>
+                  <div class="part-row"><span class="part-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg></span><div class="part-name"><small>CPU</small><span>AMD 锐龙 5 7500F</span></div><span class="part-price">¥ 950</span></div>
+                  <div class="part-row"><span class="part-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h4v6H7zM15 9h2M15 13h2"/></svg></span><div class="part-name"><small>显卡</small><span>RX 9060 XT 16G</span></div><span class="part-price">¥ 2,899</span></div>
+                  <div class="part-row"><span class="part-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 7h6M9 11h6M9 15h3"/></svg></span><div class="part-name"><small>主板</small><span>华硕 B650M-K</span></div><span class="part-price">¥ 649</span></div>
+                  <div class="part-row"><span class="part-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3c4 4 7 6.5 7 11a7 7 0 1 1-14 0c0-4.5 3-7 7-11Z"/><path d="M9 15a3 3 0 0 0 3 3"/></svg></span><div class="part-name"><small>内存</small><span>DDR5 32G 行情估价</span></div><span class="part-price">¥ 580</span></div>
                 </div>
               </div>
             </div>
           </div>
           <div class="float-card float-check" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.4 8 8 9 4.6-1 8-4 8-9V6l-8-3Z"/><path d="m8 12 3 3 5-6"/></svg>
-            <div><small>智能检测</small><strong>8 项硬件已检查</strong></div>
+            <div><small>六维循环验证</small><strong>改动差价全透明</strong></div>
           </div>
         </div>
       </div>
@@ -717,12 +761,67 @@
     <div class="workflow" aria-label="装机流程">
       <div class="container workflow-inner">
         <div class="workflow-title">一套流程，完成装机决策</div>
-        <div class="workflow-step"><span>1</span>选择硬件</div>
-        <div class="workflow-step"><span>2</span>检查兼容</div>
-        <div class="workflow-step"><span>3</span>分析性能</div>
-        <div class="workflow-step"><span>4</span>保存方案</div>
+        <div class="workflow-step"><span>1</span>聊出预算用途</div>
+        <div class="workflow-step"><span>2</span>AI 循环验算</div>
+        <div class="workflow-step"><span>3</span>雷达对比微调</div>
+        <div class="workflow-step"><span>4</span>采纳云端同步</div>
       </div>
     </div>
+
+    <section class="section section-alt" id="ai-agent">
+      <div class="container showcase-grid">
+        <div class="showcase-copy reveal">
+          <div class="eyebrow">New in 5.0 AI Build Agent</div>
+          <h2>说出预算和用途，<br>配单微调像聊天</h2>
+          <p>不用先背完硬件参数表，像和懂行的朋友对话一样提出需求与连续追问，结合本地硬件库、DDR4 / DDR5 近期行情与六维雷达图循环验证，给出更贴合场景的配置组合</p>
+          <ul class="check-list">
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>支持自然对话、硬件问答与连续追问改单，覆盖主流预算与低预算「垃圾佬」淘金方案</li>
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>多轮修改与手动换件改价自动汇总「改动记录」，新旧型号、单项与整机差价一目了然</li>
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>左侧压入式历史对话抽屉与云端同步，普通用户每日 10 万 tokens、donator 每日 30 万 tokens</li>
+          </ul>
+        </div>
+        <div class="agent-stage reveal" aria-label="DIYAss 5.0 AI 装机与配置改动记录示意">
+          <div class="agent-card">
+            <div class="agent-head">
+              <span class="agent-brand">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 1.5 4.5L18 9l-4.5 1.5L12 15l-1.5-4.5L6 9l4.5-1.5L12 3Z"/></svg>
+                AI 装机
+              </span>
+              <span class="agent-quota">六维验证已通过</span>
+            </div>
+            <div class="agent-stream">
+              <div class="agent-msg-user">预算 11000，2K 玩 3A 兼顾剪辑，再省 500</div>
+              <div class="agent-msg-ai">已把预算收紧到 ¥10,500，保留 2K 高画质显卡主力，并列出本轮具体变动</div>
+              <div class="agent-plan-box">
+                <div class="agent-plan-top">
+                  <strong>2K 3A 与创作方案</strong>
+                  <b>¥ 10,500</b>
+                </div>
+                <div class="agent-diff-list">
+                  <div class="agent-diff-row">
+                    <span>CPU <s>R7 9800X3D</s> → R7 9700X</span>
+                    <em class="agent-diff-save">−¥820</em>
+                  </div>
+                  <div class="agent-diff-row">
+                    <span>散热 <s>360 水冷</s> → 双塔风冷</span>
+                    <em class="agent-diff-save">−¥180</em>
+                  </div>
+                  <div class="agent-diff-row">
+                    <span>显卡 升级高频非公版 RTX 5070 Ti</span>
+                    <em class="agent-diff-up">+¥500</em>
+                  </div>
+                  <div class="agent-diff-row">
+                    <span>整机 ¥11,000 → ¥10,500</span>
+                    <em class="agent-diff-save">节省 ¥500</em>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="agent-note">AI 生成内容仅供参考</div>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <section class="section" id="features">
       <div class="container">
@@ -731,38 +830,38 @@
             <div class="eyebrow">Core Features</div>
             <h2>装机所需的，<br>不止一个配置单</h2>
           </div>
-          <p>把繁琐的查资料、比价格和算性能交给工具，把最终决定留给你</p>
+          <p>把繁琐的查资料、比行情和算性能交给工具，把最终决定留给你</p>
         </div>
         <div class="feature-grid">
           <article class="feature-card reveal">
-            <span class="feature-tag">BUILD</span>
-            <div class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 7h8M8 11h8M8 15h4M17 16v3M15.5 17.5h3"/></svg></div>
-            <h3>整机方案生成</h3><p>按槽位选择 CPU、显卡、主板，总价实时更新，方案快速成型</p>
+            <span class="feature-tag">AI AGENT</span>
+            <div class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 1.5 4.5L18 9l-4.5 1.5L12 15l-1.5-4.5L6 9l4.5-1.5L12 3ZM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z"/></svg></div>
+            <h3>对话式 AI 装机</h3><p>自然对话配单、追问改价与低预算淘金方案，结合硬件库、行情与六维验证</p>
+          </article>
+          <article class="feature-card reveal">
+            <span class="feature-tag">DIFF LOG</span>
+            <div class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 7h12M8 12h12M8 17h12M4 7h.01M4 12h.01M4 17h.01"/></svg></div>
+            <h3>配置改动记录</h3><p>AI 连续改单或采纳后手动换件改价，自动汇总新旧型号、差价与能力变化</p>
           </article>
           <article class="feature-card reveal">
             <span class="feature-tag">IMPORT</span>
             <div class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m3 17 5-4 4 3 3-3 6 5M16 2v4M14 4h4"/></svg></div>
-            <h3>截图导入</h3><p>购物车截图一键导入，硬件自动识别成方案，免去逐个手填</p>
+            <h3>截图导入与整机方案</h3><p>购物车截图识别成单，多块硬盘、散热槽位、参考价与无框内联改价一应俱全</p>
           </article>
           <article class="feature-card reveal">
             <span class="feature-tag">AI INSIGHT</span>
-            <div class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 1.5 4.5L18 9l-4.5 1.5L12 15l-1.5-4.5L6 9l4.5-1.5L12 3ZM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15ZM5 14l.8 2.2L8 17l-2.2.8L5 20l-.8-2.2L2 17l2.2-.8L5 14Z"/></svg></div>
-            <h3>AI 分析</h3><p>检测性能瓶颈、电源稳定性与矿卡、魔改风险，提前帮你避坑</p>
+            <div class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v6c0 5 3.4 8 8 9 4.6-1 8-4 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></svg></div>
+            <h3>AI 分析与可靠性检测</h3><p>评估性能瓶颈、电源稳定性、矿卡与魔改风险，提前帮你避开隐蔽硬件坑</p>
           </article>
           <article class="feature-card reveal">
-            <span class="feature-tag">COMPARE</span>
+            <span class="feature-tag">MARKET</span>
             <div class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></div>
-            <h3>性价比排行</h3><p>性价比、跑分、功耗多维排序，切换项目即可直观比较</p>
-          </article>
-          <article class="feature-card reveal">
-            <span class="feature-tag">EXTEND</span>
-            <div class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8"/><circle cx="12" cy="12" r="4"/></svg></div>
-            <h3>自定义扩展</h3><p>自由添加硬件、填写性能分、自定义排行项目，硬件库随你扩充</p>
+            <h3>内存行情与性价比排行</h3><p>接入 DDR4 / DDR5 近期行情参考，性价比、跑分、功耗与自定义项目多维对比</p>
           </article>
           <article class="feature-card reveal">
             <span class="feature-tag">CLOUD</span>
             <div class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18h10a4 4 0 0 0 .7-7.94A6 6 0 0 0 6.25 8.1 4.5 4.5 0 0 0 7 18Z"/><path d="m9 14 3-3 3 3M12 11v7"/></svg></div>
-            <h3>云同步 · 云方案</h3><p>账号云同步，方案上传云端，按获赞排序，让好方案被看见</p>
+            <h3>云同步与云方案社区</h3><p>整机方案、自定义硬件与 AI 对话云端同步，公开云方案支持筛选、点赞与一键复制</p>
           </article>
         </div>
       </div>
@@ -773,7 +872,7 @@
         <div class="showcase-copy reveal">
           <div class="eyebrow">Compatibility Check</div>
           <h2>选错硬件，<br>在下单前就知道</h2>
-          <p>插槽、内存代别、电源功率即时校验与其收货后反复排查，不如在搭配时就发现问题</p>
+          <p>插槽、内存代别、电源功率即时校验，与其收货后反复排查，不如在搭配时就发现问题</p>
           <ul class="check-list">
             <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>CPU 与主板插槽匹配检查</li>
             <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>内存代别与平台兼容性提醒</li>
@@ -790,14 +889,14 @@
     <section class="section" id="radar">
       <div class="container radar-grid">
         <div class="radar-copy showcase-copy reveal">
-          <div class="eyebrow">Performance Radar</div>
-          <h2>六项维度，<br>看清每一处短板</h2>
-          <p>性能与场景双视角，六维雷达图直观展开不只看跑分高低，也看这套配置是否真正适合你</p>
+          <div class="eyebrow">Performance Radar 2.0</div>
+          <h2>双六维雷达，<br>看清每一处短板与亮点</h2>
+          <p>升级至 DIYAss-2.0 算法，叠加同价位均衡参考轮廓并自动红色高亮超参考优势项，连核显方案与老显卡折算都直观可见</p>
           <div class="radar-points">
-            <div class="radar-point"><strong>性能六维</strong><span>硬件能力一目了然</span></div>
-            <div class="radar-point"><strong>场景六维</strong><span>游戏与创作按需评估</span></div>
-            <div class="radar-point"><strong>方案对比</strong><span>快速发现配置差异</span></div>
-            <div class="radar-point"><strong>短板识别</strong><span>避免明显性能瓶颈</span></div>
+            <div class="radar-point"><strong>性能六维</strong><span>单核、多核、游戏、显存等硬件能力一目了然</span></div>
+            <div class="radar-point"><strong>场景六维</strong><span>3A、网游、视频、AI 创作与稳定性按需评估</span></div>
+            <div class="radar-point"><strong>同价均衡参考</strong><span>虚线基准轮廓对照，超参考维度红色高亮</span></div>
+            <div class="radar-point"><strong>核显与老卡兼容</strong><span>自动估算核显与老卡跑分，不再大面积待测</span></div>
           </div>
         </div>
         <div class="radar-stage reveal">
@@ -846,7 +945,7 @@
         <div class="ranking-copy showcase-copy reveal">
           <div class="eyebrow">Value Ranking</div>
           <h2>不止看价格，<br>更看每一分钱的价值</h2>
-          <p>性价比、跑分、功耗多维排序，不同硬件组合直观对比切换分析项目，快速找到更适合预算的方案</p>
+          <p>性价比、跑分、功耗多维排序，不同硬件组合直观对比，切换分析项目，快速找到更适合预算的方案</p>
           <ul class="check-list">
             <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>多个方案同屏比较</li>
             <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>自定义排行项目与性能分</li>
@@ -858,26 +957,26 @@
     <section class="section experience-section" id="design">
       <div class="container experience-grid">
         <div class="showcase-copy reveal">
-          <div class="eyebrow">Glass UI Design</div>
-          <h2>玻璃质感的<br>UI 设计</h2>
-          <p>半透明材质、柔和模糊与清晰层级，让硬件信息在光影之间自然呈现，操作重点始终保持醒目</p>
+          <div class="eyebrow">Liquid Glass 5.0</div>
+          <h2>液态玻璃，<br>全新零接缝手感</h2>
+          <p>全新零重叠页面衔接动画、预测性侧滑返回与顶部/底部零接缝渐进模糊过渡，让每一次切换、滚动与展开都顺滑自然</p>
           <ul class="check-list">
-            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>半透明玻璃材质与细腻背景模糊</li>
-            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>胶囊式信息层级贴合移动端操作习惯</li>
-            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>柔和光影之下保持清晰的内容对比</li>
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>全透明悬浮顶栏、底部输入胶囊与液态玻璃浮层菜单</li>
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>主页面头尾零接缝渐进模糊，卡片自然潜入玻璃栏下方</li>
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>紧凑一排多主题色卡，新增黑白风格「系统主题色」</li>
           </ul>
         </div>
-        <div class="glass-stage reveal" aria-label="玻璃质感 UI 设计示意">
+        <div class="glass-stage reveal" aria-label="液态玻璃 UI 设计示意">
           <div class="glass-panel">
-            <div class="glass-panel-head"><span>我的装机方案</span><b>已保存</b></div>
-            <div class="glass-total">¥ 4,017<small>整机总价</small></div>
+            <div class="glass-panel-head"><span>我的装机方案</span><b>已同步</b></div>
+            <div class="glass-total">¥ 6,020<small>整机总价</small></div>
             <div class="glass-pills">
-              <div class="glass-pill"><span>CPU · AMD 锐龙 7</span><strong>¥ 899</strong></div>
-              <div class="glass-pill"><span>显卡 · RX 9060 XT</span><strong>¥ 2,699</strong></div>
-              <div class="glass-pill"><span>主板 · B85M-G</span><strong>¥ 299</strong></div>
+              <div class="glass-pill"><span>CPU  AMD 锐龙 5 7500F</span><strong>¥ 950</strong></div>
+              <div class="glass-pill"><span>显卡  RX 9060 XT 16G</span><strong>¥ 2,899</strong></div>
+              <div class="glass-pill"><span>主板  华硕 B650M-K</span><strong>¥ 649</strong></div>
             </div>
           </div>
-          <div class="glass-floating"><small>GLASS EFFECT</small><strong>柔和模糊 · 清晰层级</strong></div>
+          <div class="glass-floating"><small>LIQUID GLASS 5.0</small><strong>零接缝渐进模糊</strong></div>
         </div>
       </div>
     </section>
@@ -913,7 +1012,7 @@
       <div class="container stats-layout">
         <div class="stats-copy reveal"><h2>一个不断成长的<br>硬件数据库</h2><p>跑分数据持续补充，覆盖更多主流硬件型号</p></div>
         <div class="stats reveal">
-          <div class="stat"><b data-count="400" data-suffix="+">400+</b><span>硬件型号</span></div>
+          <div class="stat"><b data-count="430" data-suffix="+">430+</b><span>硬件型号</span></div>
           <div class="stat"><b data-count="8">8</b><span>品类覆盖</span></div>
           <div class="stat"><b data-count="6">6</b><span>雷达图维度</span></div>
           <div class="stat"><b data-count="0">0</b><span>内购收费</span></div>
@@ -925,11 +1024,11 @@
       <div class="container">
         <div class="download-panel reveal">
           <div class="download-content">
-            <div class="eyebrow">Build Your Next PC</div>
-            <h2>下一台电脑，从清晰的方案开始</h2>
-            <p>完全免费 · 无内购 · 仅支持 Android 移动端</p>
+            <div class="eyebrow">DIYAss 5.0.0 现已发布</div>
+            <h2>下一台电脑，从和 AI 聊聊开始</h2>
+            <p>完全免费 无内购 仅支持 Android 移动端</p>
             <div class="button-row">
-              <a class="button button-primary" href="https://github.com/shixer230-ai/DIYAss/releases/latest" target="_blank" rel="noopener noreferrer">立即下载 Android 版<svg class="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a>
+              <a class="button button-primary" href="https://github.com/shixer230-ai/DIYAss/releases/latest" target="_blank" rel="noopener noreferrer">立即下载 Android 5.0.0<svg class="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a>
               <a class="button button-secondary" href="https://afdian.com/a/DIYAss" target="_blank" rel="noopener noreferrer">支持开发者</a>
             </div>
           </div>
@@ -948,11 +1047,11 @@
           </a>
           <p>免费开源的 Android 装机方案生成与分析工具，让每一次硬件选择都有据可依</p>
         </div>
-        <div class="footer-column"><h3>产品</h3><ul><li><a href="#features">功能特色</a></li><li><a href="#radar">雷达分析</a></li><li><a href="#download">下载 Android 版</a></li></ul></div>
+        <div class="footer-column"><h3>产品</h3><ul><li><a href="#ai-agent">AI 装机</a></li><li><a href="#features">功能特色</a></li><li><a href="#radar">雷达分析</a></li><li><a href="#download">下载 Android 版</a></li></ul></div>
         <div class="footer-column"><h3>开源社区</h3><ul><li><a href="https://github.com/shixer230-ai/DIYAss" target="_blank" rel="noopener noreferrer">GitHub</a></li><li><a href="https://github.com/shixer230-ai/DIYAss/releases/latest" target="_blank" rel="noopener noreferrer">版本发布</a></li><li><a href="https://github.com/shixer230-ai/DIYAss/issues" target="_blank" rel="noopener noreferrer">反馈问题</a></li></ul></div>
         <div class="footer-column"><h3>支持</h3><ul><li><a href="https://afdian.com/a/DIYAss" target="_blank" rel="noopener noreferrer">爱发电</a></li><li><a href="https://github.com/shixer230-ai/DIYAss" target="_blank" rel="noopener noreferrer">参与贡献</a></li></ul></div>
       </div>
-      <div class="footer-bottom"><span>© <span id="year">2026</span> DIYAss · 免费开源</span><span>丝滑装机，一键搞定</span></div>
+      <div class="footer-bottom"><span>© <span id="year">2026</span> DIYAss  CreativeDesign ZkeRurQwQ / 蓝色大肥鱼Accomplish / 哈基米极其猫</span><span>Apache 2.0 开源 丝滑装机</span></div>
     </div>
   </footer>
 

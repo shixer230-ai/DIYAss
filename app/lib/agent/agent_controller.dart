@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -235,6 +236,12 @@ class CloudAgentGateway implements AgentCloudGateway {
       } catch (_) {}
     }
     if (map == null) throw Exception('云端返回格式异常，请重试');
+    final quotaMap = map['agentQuota'];
+    if (quotaMap is Map && quotaMap['isDonator'] is bool) {
+      unawaited(
+        AuthService.instance.syncDonatorFromServer(quotaMap['isDonator'] as bool),
+      );
+    }
     final error = map['error'];
     if (error is String && error.isNotEmpty) throw Exception(error);
     return map;

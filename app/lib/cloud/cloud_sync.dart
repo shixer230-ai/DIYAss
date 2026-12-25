@@ -384,4 +384,42 @@ class CloudSync {
     if (error is String && error.isNotEmpty) throw Exception(error);
     return map['ok'] == true;
   }
+
+  /// 通过云函数权威查询当前登录用户的 donator 状态（绕过客户端 DB 权限与 token 刷新限制）
+  /// - isDonator 非空：云端已明确返回 true / false
+  /// - isDonator 为 null：旧版云函数未支持、网络异常或登录态待刷新
+  static Future<({bool? isDonator, bool authError})> fetchDonatorStatus() async {
+    if (!CloudApp.isReady || !AuthService.instance.isLoggedIn) {
+      return (isDonator: null, authError: false);
+    }
+    try {
+      final res = await CloudApp.app.callFunction(
+        name: 'aiChat',
+        data: {'v': 1, 'mode': 'donator_status'},
+      );
+      if (!res.isSuccess) {
+        final detail = '${res.code ?? ''} ${res.message ?? ''}';
+        return (
+          isDonator: null,
+          authError: AuthService.looksLikeAuthError(detail),
+        );
+      }
+      final map = _parseResult(res.result);
+      final ver = asInt(map['agentVersion']);
+      if (ver >= 6 && map['ok'] == true && map['isDonator'] is bool) {
+        return (isDonator: map['isDonator'] as bool, authError: false);
+      }
+      final error = map['error'];
+      if (error is String &&
+          (error.contains('登录') || AuthService.looksLikeAuthError(error))) {
+        return (isDonator: null, authError: true);
+      }
+      return (isDonator: null, authError: false);
+    } catch (e) {
+      return (
+        isDonator: null,
+        authError: AuthService.looksLikeAuthError(e.toString()),
+      );
+    }
+  }
 }

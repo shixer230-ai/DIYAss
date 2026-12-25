@@ -238,12 +238,19 @@ class ProfilePage extends StatelessWidget {
                   ),
                 );
               }
+              final accountLabel = (auth.username?.isNotEmpty ?? false)
+                  ? auth.username!
+                  : (auth.user?.email ?? '');
               return Column(
                 children: [
                   ListTile(
                     leading: const Icon(Icons.cloud_done_outlined),
                     title: const Text('账号已登录'),
-                    subtitle: Text(auth.username ?? ''),
+                    subtitle: Text(accountLabel),
+                    onTap: () async {
+                      await AuthService.instance.refreshUser();
+                      await AuthService.instance.refreshDonator();
+                    },
                   ),
                   ListTile(
                     leading: const Icon(Icons.logout),
@@ -751,6 +758,7 @@ class ProfilePage extends StatelessWidget {
     if (orderNo == null || !context.mounted) return;
     try {
       await CloudSync.verifyDonation(orderNo);
+      await AuthService.instance.markDonatorConfirmed();
       await AuthService.instance.refreshDonator();
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -842,30 +850,31 @@ class _DisclaimerPage extends StatelessWidget {
             style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
           const SizedBox(height: 16),
-          _section(theme, '一、性价比分析', [
-            '本应用的性价比排行、六维雷达图、AI 分析、整机功耗估算等结果，均为基于算法与参考数据的估算，仅供参考，不构成任何购买建议或承诺',
-            '请在购买前自行核实产品信息、价格与兼容性，独立做出判断',
+          _section(theme, '一、分析与 AI 装机结果', [
+            '本应用的性价比排行、六维雷达图、AI 分析、AI 装机配单与整机功耗估算等结果，均为基于算法、参考数据与大模型生成的估算内容，仅供参考，不构成任何购买建议或承诺',
+            'AI 生成内容可能存在型号遗漏、价格偏差、兼容判断疏漏或信息滞后，下单前请务必自行核实硬件规格、实付价格、机箱尺寸与供电兼容性，独立做出判断',
           ]),
-          _section(theme, '二、数据准确性', [
-            '应用内的硬件型号、价格、跑分、功耗、规格等数据，来自公开资料整理与用户录入，可能存在误差或滞后',
-            '价格会随市场波动，实际以购买平台展示为准；跑分与功耗为参考约值，随平台、驱动、测试环境不同会有差异',
+          _section(theme, '二、数据与行情准确性', [
+            '应用内的硬件型号、参考价、跑分、功耗、规格等数据，来自公开资料整理、近期市场行情参考与用户录入，可能存在误差或滞后',
+            '硬件与内存等配件价格随市场实时波动，实际以购买平台展示为准；二手或老旧硬件成色与稳定性差异较大，评分仅作参考；跑分与功耗为参考约值，随平台、驱动与测试环境不同会有差异',
             '应用不保证数据绝对准确、完整或实时，因数据偏差造成的任何损失，应用方不承担责任',
           ]),
           _section(theme, '三、云服务与 AI 功能', [
-            '账号云同步、AI 分析、donator 权益等功能，依赖云服务器与第三方服务（如 DeepSeek、爱发电等）',
-            '受项目资金、维护成本、第三方政策等因素影响，上述功能可能随时调整、限流或停用，不构成持续提供的承诺',
+            '账号云同步、AI 分析、AI 装机、对话云同步与 donator 权益等功能，依赖云服务器与第三方服务（如 DeepSeek、爱发电等）',
+            '为保障服务稳定，AI 分析、AI 装机与云方案上传均设有每日使用额度；受项目资金、维护成本与第三方政策等因素影响，上述功能及额度可能随时调整、限流或停用，不构成持续提供的承诺',
             '若相关功能停用，本地已保存的数据（整机方案、硬件清单等）不会丢失，核心的本地功能仍可正常使用',
           ]),
           _section(theme, '四、隐私与数据', [
             '本应用以本地功能为主，硬件库浏览、整机方案、性价比分析、兼容性检测、配置单导入导出等均无需登录、无需联网',
+            '使用 AI 分析或 AI 装机时，你的配置信息与提问文本会发送至云端 AI 服务用于生成回复，请勿在对话中输入密码、手机号、证件号等个人敏感信息',
             '图片导入在本地完成文字识别，原始图片不会上传；仅当本地识别信息不足时，才把识别出的文字（非图片）发送给云端 AI 做结构化解析',
             '账号功能需要邮箱（用于注册、登录与验证码），仅用于身份识别与云同步，不用于其他用途',
-            '登录后，你可自愿将整机方案、自定义硬件项目上传到云端同步，头像也可上传到云端存储；未上传的数据只保存在本机',
+            '登录后，整机方案、自定义硬件项目、AI 装机对话记录可同步至云端以便跨设备查看，头像也可上传到云端存储，你可以随时在应用内删除云端记录；未登录时数据仅保存在本机',
             '开通 donator 需填写爱发电订单号用于核验，不涉及支付密码、银行卡等敏感信息',
             '本应用不收集通讯录、位置、短信等与功能无关的信息，也不会向第三方出售或共享你的数据',
           ]),
           _section(theme, '五、其他', [
-            '本应用为独立开发者项目，若因使用本应用产生任何直接或间接损失，应用方不承担法律责任',
+            '本应用为独立开发者项目，若因使用本应用（含 AI 生成配置与建议）产生任何直接或间接损失，应用方不承担法律责任',
             '最终解释权归开发者所有',
           ]),
         ],

@@ -8,7 +8,7 @@ const { URL } = require('url');
 
 const app = cloudbase.init({ env: cloudbase.SYMBOL_CURRENT_ENV });
 
-const AGENT_VERSION = 5;
+const AGENT_VERSION = 6;
 
 // ===== 原有模式系统提示词（保持 100% 向后兼容）=====
 const SYSTEM_PROMPT = `你是一名资深 DIY 装机专家。请根据用户提供的整机配置做分析，务必遵守：
@@ -363,15 +363,120 @@ function getUid() {
   }
 }
 
-async function isDonator(uid) {
+function parseDocRow(res) {
+  if (!res || res.data == null) return null;
+  if (Array.isArray(res.data)) return res.data[0] || null;
+  if (typeof res.data === 'object') return res.data;
+  return null;
+}
+
+function isEnabledFlag(v) {
+  return (
+    v === true ||
+    v === 1 ||
+    (typeof v === 'string' && v.trim().toLowerCase() === 'true')
+  );
+}
+
+function isDisabledFlag(v) {
+  return (
+    v === false ||
+    v === 0 ||
+    (typeof v === 'string' && v.trim().toLowerCase() === 'false')
+  );
+}
+
+// 权威解析捐赠状态：{ confirmed, isDonator }
+// 规则：
+// 1. 显式 enabled=false（人工撤销）始终优先于任何历史记录（deny-takes-precedence）
+// 2. 兼容文档 _id=uid、自动 _id + uid 字段、布尔/数字/字符串 enabled
+// 3. 仅当 donators 集合查询干净成功且无记录时，才凭 donations 已核验订单自愈补齐
+// 4. 数据库异常时返回 confirmed=false，避免 donator_status 误清客户端缓存或误复活已撤销账号
+async function resolveDonatorStatus(uid, dbOverride = null) {
+  const u = typeof uid === 'string' ? uid.trim() : '';
+  if (!u) return { confirmed: true, isDonator: false };
+  const db = dbOverride || app.database();
+  let donatorsQueryFailed = false;
+  let docFoundEnabled = null;
+
+  // 1. 按文档 _id = uid 查（兼容手工添加漏写 uid 字段及标准写入）
   try {
-    const db = app.database();
-    const res = await db.collection('donators').doc(uid).get();
-    const row = res && res.data && res.data[0];
-    return !!(row && row.enabled === true);
+    const res = await db.collection('donators').doc(u).get();
+    const row = parseDocRow(res);
+    if (row) {
+      if (isDisabledFlag(row.enabled)) {
+        return { confirmed: true, isDonator: false };
+      }
+      if (isEnabledFlag(row.enabled)) {
+        docFoundEnabled = row;
+      }
+    }
   } catch (e) {
-    return false;
+    donatorsQueryFailed = true;
   }
+
+  // 2. 按字段 where({ uid }) 全量扫描，确保任意记录的显式 enabled=false 优先生效
+  let whereFoundEnabled = null;
+  try {
+    const res = await db.collection('donators').where({ uid: u }).limit(20).get();
+    const rows = Array.isArray(res && res.data) ? res.data : [];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      if (isDisabledFlag(row.enabled)) {
+        return { confirmed: true, isDonator: false };
+      }
+      if (isEnabledFlag(row.enabled) && !whereFoundEnabled) {
+        whereFoundEnabled = row;
+      }
+    }
+  } catch (e) {
+    donatorsQueryFailed = true;
+  }
+
+  if (docFoundEnabled) {
+    if (docFoundEnabled.uid !== u) {
+      try {
+        const next = Object.assign({}, docFoundEnabled, { uid: u, enabled: true });
+        delete next._id;
+        await db.collection('donators').doc(u).set(next);
+      } catch (_) {}
+    }
+    return { confirmed: true, isDonator: true };
+  }
+
+  if (whereFoundEnabled) {
+    if (whereFoundEnabled._id && whereFoundEnabled._id !== u) {
+      try {
+        await db.collection('donators').doc(u).set({ uid: u, enabled: true, migratedAt: Date.now() });
+      } catch (_) {}
+    }
+    return { confirmed: true, isDonator: true };
+  }
+
+  // donators 查询异常时不得进 donations 自愈，也不返回 confirmed=true
+  if (donatorsQueryFailed) {
+    return { confirmed: false, isDonator: false };
+  }
+
+  // 3. 兜底自愈：donators 查询干净且无任何记录时，查 donations 已核验订单
+  try {
+    const res = await db.collection('donations').where({ uid: u }).limit(1).get();
+    const rows = Array.isArray(res && res.data) ? res.data : [];
+    if (rows.length > 0) {
+      try {
+        await db.collection('donators').doc(u).set({ uid: u, enabled: true, repairedAt: Date.now() });
+      } catch (_) {}
+      return { confirmed: true, isDonator: true };
+    }
+    return { confirmed: true, isDonator: false };
+  } catch (e) {
+    return { confirmed: false, isDonator: false };
+  }
+}
+
+async function isDonator(uid, dbOverride = null) {
+  const r = await resolveDonatorStatus(uid, dbOverride);
+  return !!r.isDonator;
 }
 
 function getBeijingDate() {
@@ -1504,6 +1609,24 @@ exports.main = async (event, context) => {
     return await handleChatSyncDelete(uid, inner);
   }
 
+  // 模式 1C：权威查询当前登录用户的 donator 状态（不消耗额度，绕过客户端 DB 权限与 token 刷新限制）
+  if (mode === 'donator_status') {
+    const status = await resolveDonatorStatus(uid);
+    if (!status.confirmed) {
+      return {
+        ok: false,
+        error: '捐赠状态查询暂不可用，请稍后重试',
+        agentVersion: AGENT_VERSION,
+      };
+    }
+    return {
+      ok: true,
+      uid,
+      isDonator: status.isDonator,
+      agentVersion: AGENT_VERSION,
+    };
+  }
+
   const apiKey = process.env.DEEPSEEK_API_KEY;
   if (!apiKey) {
     return { error: '未配置 AI 接口 Key（请在云函数环境变量里填 DEEPSEEK_API_KEY）' };
@@ -1654,4 +1777,9 @@ exports._test = {
   stripUnsafeKeys,
   isCatalogItemId,
   quoteCacheDocId,
+  parseDocRow,
+  isEnabledFlag,
+  isDisabledFlag,
+  resolveDonatorStatus,
+  isDonator,
 };

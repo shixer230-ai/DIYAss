@@ -47,16 +47,68 @@ function getUid() {
   }
 }
 
-// 是否捐赠用户（donators 集合里 enabled=true，文档 id 用 uid）
+function parseDocRow(res) {
+  if (!res || res.data == null) return null;
+  if (Array.isArray(res.data)) return res.data[0] || null;
+  if (typeof res.data === 'object') return res.data;
+  return null;
+}
+
+function isEnabledFlag(v) {
+  return v === true || v === 1 || (typeof v === 'string' && v.trim().toLowerCase() === 'true');
+}
+
+function isDisabledFlag(v) {
+  return v === false || v === 0 || (typeof v === 'string' && v.trim().toLowerCase() === 'false');
+}
+
+// 统一判断捐赠用户：显式 enabled=false 优先（deny-takes-precedence），
+// 仅在 donators 查询干净且无记录时才凭 donations 自愈
 async function isDonator(uid) {
+  const u = typeof uid === 'string' ? uid.trim() : '';
+  if (!u) return false;
+  const db = app.database();
+  let donatorsQueryFailed = false;
+  let foundEnabled = false;
+
   try {
-    const db = app.database();
-    const res = await db.collection('donators').doc(uid).get();
-    const row = res && res.data && res.data[0];
-    return !!(row && row.enabled === true);
+    const res = await db.collection('donators').doc(u).get();
+    const row = parseDocRow(res);
+    if (row) {
+      if (isDisabledFlag(row.enabled)) return false;
+      if (isEnabledFlag(row.enabled)) foundEnabled = true;
+    }
   } catch (e) {
-    return false;
+    donatorsQueryFailed = true;
   }
+
+  try {
+    const res = await db.collection('donators').where({ uid: u }).limit(20).get();
+    const rows = Array.isArray(res && res.data) ? res.data : [];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      if (isDisabledFlag(row.enabled)) return false;
+      if (isEnabledFlag(row.enabled)) foundEnabled = true;
+    }
+  } catch (e) {
+    donatorsQueryFailed = true;
+  }
+
+  if (foundEnabled) return true;
+  if (donatorsQueryFailed) return false;
+
+  try {
+    const res = await db.collection('donations').where({ uid: u }).limit(1).get();
+    const rows = Array.isArray(res && res.data) ? res.data : [];
+    if (rows.length > 0) {
+      try {
+        await db.collection('donators').doc(u).set({ uid: u, enabled: true, repairedAt: Date.now() });
+      } catch (_) {}
+      return true;
+    }
+  } catch (e) {}
+
+  return false;
 }
 
 // 把方案转成一段供检测的文本（用中文品类名，便于关键词命中）

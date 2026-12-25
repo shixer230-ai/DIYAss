@@ -124,7 +124,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 180));
     await tester.pumpAndSettle();
-    expect(find.text('一、性价比分析'), findsOneWidget);
+    expect(find.text('一、分析与 AI 装机结果'), findsOneWidget);
 
     await tester.pageBack();
     await tester.pumpAndSettle();

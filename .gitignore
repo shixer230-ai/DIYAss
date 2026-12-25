@@ -37,6 +37,7 @@ bin/
 # 云函数部署产物（zip 由 index.js + package.json 打包生成，不入库）
 cloudfunctions/aiChat/aiChat.zip
 cloudfunctions/publishHardware/publishHardware.zip
+cloudfunctions/publishPlan/publishPlan.zip
 cloudfunctions/verifyDonation/verifyDonation.zip
 
 # Android Gradle 构建产物（assembleRelease 生成，不入库）
@@ -45,3 +46,6 @@ app/android/build/
 # 官网构建产物与依赖（vite build / npm install 生成，不入库）
 website/dist/
 website/node_modules/
+
+# 宣传片本地素材与分镜工作区（不入库）
+promo/
