@@ -97,7 +97,10 @@ class _HardwareListPageState extends State<HardwareListPage>
   Future<void> _openForm(String category) async {
     final saved = await Navigator.push<bool>(
       context,
-      MaterialPageRoute(builder: (_) => HardwareFormPage(category: category)),
+      GlassPageRoute(
+        originAlignment: Alignment.bottomRight,
+        builder: (_) => HardwareFormPage(category: category),
+      ),
     );
     if (saved == true) _load();
   }

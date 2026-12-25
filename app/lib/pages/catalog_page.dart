@@ -31,6 +31,7 @@ class _CatalogPageState extends State<CatalogPage>
   final _searchController = TextEditingController();
   List<HardwareSpec> _userSpecs = [];
   List<HardwareSpec> _cloudSpecs = [];
+  List<HardwareSpec> _allSpecs = kHardwareCatalog;
   bool _cloudSynced = false;
   String _query = '';
 
@@ -96,6 +97,7 @@ class _CatalogPageState extends State<CatalogPage>
     setState(() {
       _userSpecs = specs;
       _cloudSpecs = cloud;
+      _allSpecs = [...kHardwareCatalog, ...cloud, ...specs];
     });
     _refreshCloud();
     _loadCloudPlans();
@@ -108,22 +110,35 @@ class _CatalogPageState extends State<CatalogPage>
     await syncHardwareCatalogFromCloud();
     final cloud = await HardwareCatalogStore().load();
     if (!mounted) return;
-    setState(() => _cloudSpecs = cloud);
+    setState(() {
+      _cloudSpecs = cloud;
+      _allSpecs = [...kHardwareCatalog, ...cloud, ..._userSpecs];
+    });
   }
 
-  Future<void> _openDetail(HardwareSpec spec) async {
+  Future<void> _openDetail(
+    HardwareSpec spec, {
+    String? heroKey,
+    BuildContext? originContext,
+  }) async {
     await Navigator.push(
       context,
-      MaterialPageRoute(builder: (_) => CatalogDetailPage(spec: spec)),
+      GlassPageRoute(
+        originRect: rectFromContext(originContext),
+        originRadius: kInnerRadius,
+        builder: (_) => CatalogDetailPage(spec: spec, heroKey: heroKey),
+      ),
     );
     // 返回后刷新，可能增删了「我的添加」
     _load();
   }
 
-  Future<void> _openCustomForm() async {
+  Future<void> _openCustomForm([BuildContext? originContext]) async {
     final saved = await Navigator.push<HardwareSpec>(
       context,
-      MaterialPageRoute(builder: (_) => const UserSpecFormPage()),
+      GlassPageRoute(
+        builder: (_) => const UserSpecFormPage(),
+      ),
     );
     if (saved != null) _load();
   }
@@ -162,13 +177,20 @@ class _CatalogPageState extends State<CatalogPage>
     }
   }
 
-  Future<void> _openCloudPlan(CloudPlan p) async {
+  Future<void> _openCloudPlan(
+    CloudPlan p, {
+    String? heroKey,
+    BuildContext? originContext,
+  }) async {
     final deleted = await Navigator.push<bool>(
       context,
-      MaterialPageRoute(
+      GlassPageRoute(
+        originRect: rectFromContext(originContext),
+        originRadius: kInnerRadius,
         builder: (_) => CloudPlanDetailPage(
           plan: p,
           onOpenPlanTab: widget.onOpenPlanTab,
+          heroKey: heroKey,
         ),
       ),
     );
@@ -279,7 +301,7 @@ class _CatalogPageState extends State<CatalogPage>
     }
   }
 
-  Widget _buildCloudPlansTab() {
+  Widget _buildCloudPlansTab(double topClearance) {
     if (_loadingPlans && _cloudPlans.isEmpty) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -289,6 +311,7 @@ class _CatalogPageState extends State<CatalogPage>
 
     return Column(
       children: [
+        SizedBox(height: topClearance),
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
           child: GlassField(
@@ -560,6 +583,7 @@ class _CatalogPageState extends State<CatalogPage>
       );
     }
     return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
@@ -680,9 +704,18 @@ class _CatalogPageState extends State<CatalogPage>
         children: [
           for (var i = 0; i < plans.length; i++) ...[
             if (i > 0) const Divider(indent: 54, endIndent: 16),
-            InkWell(
-              onTap: () => _openCloudPlan(plans[i]),
-              child: _cloudPlanRow(plans[i]),
+            Builder(
+              builder: (rowCtx) {
+                final hk = 'cloud_other_${i}_${plans[i].id}';
+                return InkWell(
+                  onTap: () => _openCloudPlan(
+                    plans[i],
+                    heroKey: hk,
+                    originContext: rowCtx,
+                  ),
+                  child: _cloudPlanRow(plans[i], heroKey: hk),
+                );
+              },
             ),
           ],
         ],
@@ -698,9 +731,22 @@ class _CatalogPageState extends State<CatalogPage>
         children: [
           for (var i = 0; i < plans.length; i++) ...[
             if (i > 0) const Divider(indent: 54, endIndent: 16),
-            InkWell(
-              onTap: () => _openCloudPlan(plans[i]),
-              child: _cloudPlanRow(plans[i], showOwnerMenu: true),
+            Builder(
+              builder: (rowCtx) {
+                final hk = 'cloud_mine_${i}_${plans[i].id}';
+                return InkWell(
+                  onTap: () => _openCloudPlan(
+                    plans[i],
+                    heroKey: hk,
+                    originContext: rowCtx,
+                  ),
+                  child: _cloudPlanRow(
+                    plans[i],
+                    showOwnerMenu: true,
+                    heroKey: hk,
+                  ),
+                );
+              },
             ),
           ],
         ],
@@ -708,7 +754,11 @@ class _CatalogPageState extends State<CatalogPage>
     );
   }
 
-  Widget _cloudPlanRow(CloudPlan p, {bool showOwnerMenu = false}) {
+  Widget _cloudPlanRow(
+    CloudPlan p, {
+    bool showOwnerMenu = false,
+    String? heroKey,
+  }) {
     final theme = Theme.of(context);
     final uid = AuthService.instance.uid;
     final liked = uid != null && p.likedBy(uid);
@@ -726,10 +776,9 @@ class _CatalogPageState extends State<CatalogPage>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  p.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                TextHero(
+                  tag: heroKey == null ? null : '${heroKey}_name',
+                  text: p.name,
                   style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
@@ -813,75 +862,104 @@ class _CatalogPageState extends State<CatalogPage>
   bool get _searching => _query.trim().isNotEmpty;
 
   List<HardwareSpec> get _searchResults {
-    final all = [...kHardwareCatalog, ..._cloudSpecs, ..._userSpecs];
-    return all.where((s) => hardwareMatches(s, _query)).toList();
+    return _allSpecs.where((s) => hardwareMatches(s, _query)).toList();
   }
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    final headerClearance = _searching ? 68.0 : 114.0;
     return Scaffold(
-      body: SafeArea(
-        bottom: false,
-        child: NestedScrollView(
-          headerSliverBuilder: (context, innerBoxIsScrolled) => [
-            SliverAppBar(
-              pinned: false,
-              floating: false,
-              backgroundColor: Colors.transparent,
-              surfaceTintColor: Colors.transparent,
-              title: const Text('硬件库'),
-            ),
-          ],
-          body: Column(
-            children: [
-              _searchBar(),
-              if (_searching)
-                Expanded(child: _buildSearchResults())
-              else ...[
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-                  child: TabBar(
-                    controller: _tabController,
-                    isScrollable: true,
-                    tabAlignment: TabAlignment.start,
-                    // 选中分类用圆角胶囊高亮，避免默认的直角矩形指示器
-                    indicatorSize: TabBarIndicatorSize.tab,
-                    indicatorPadding: const EdgeInsets.symmetric(
-                      horizontal: 4,
-                      vertical: 8,
-                    ),
-                    indicator: BoxDecoration(
-                      color: Theme.of(context).colorScheme.primary
-                          .withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(kPillRadius),
-                    ),
-                    labelColor: Theme.of(context).colorScheme.primary,
-                    unselectedLabelColor: Theme.of(context)
-                        .colorScheme
-                        .onSurfaceVariant,
-                    dividerColor: Colors.transparent,
-                    tabs: [
-                      const Tab(text: '云方案'),
-                      const Tab(text: '我的添加'),
-                      for (final c in _categories) Tab(text: c),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: TabBarView(
+      // 搜索框位于顶部，键盘弹出时不触发布局整页重排
+      resizeToAvoidBottomInset: false,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          NestedScrollView(
+            headerSliverBuilder: (context, innerBoxIsScrolled) => [
+              SliverAppBar(
+                pinned: false,
+                floating: false,
+                backgroundColor: Colors.transparent,
+                surfaceTintColor: Colors.transparent,
+                title: const Text('硬件库'),
+              ),
+            ],
+            body: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (_searching)
+                  _buildSearchResults(headerClearance)
+                else
+                  TabBarView(
                     controller: _tabController,
                     children: [
-                      _buildCloudPlansTab(),
-                      _buildMineTab(),
-                      for (final c in _categories) _buildCategoryTab(c),
+                      _buildCloudPlansTab(headerClearance),
+                      _buildMineTab(headerClearance),
+                      for (final c in _categories)
+                        _buildCategoryTab(c, headerClearance),
                     ],
+                  ),
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: GlassTopChrome(
+                    useSafeArea: false,
+                    featherHeight: 14,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _searchBar(),
+                        if (!_searching)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+                            child: TabBar(
+                              controller: _tabController,
+                              isScrollable: true,
+                              tabAlignment: TabAlignment.start,
+                              // 选中分类用圆角胶囊高亮，避免默认的直角矩形指示器
+                              indicatorSize: TabBarIndicatorSize.tab,
+                              indicatorPadding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 8,
+                              ),
+                              indicator: BoxDecoration(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .primary
+                                    .withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(kPillRadius),
+                              ),
+                              labelColor: Theme.of(context).colorScheme.primary,
+                              unselectedLabelColor: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
+                              dividerColor: Colors.transparent,
+                              tabs: [
+                                const Tab(text: '云方案'),
+                                const Tab(text: '我的添加'),
+                                for (final c in _categories) Tab(text: c),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ],
-            ],
+            ),
           ),
-        ),
+          const Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: GlassTopChrome(
+              featherHeight: 10,
+              child: SizedBox.shrink(),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -913,7 +991,7 @@ class _CatalogPageState extends State<CatalogPage>
     );
   }
 
-  Widget _buildSearchResults() {
+  Widget _buildSearchResults(double topClearance) {
     final results = _searchResults;
     if (results.isEmpty) {
       return Center(
@@ -924,9 +1002,10 @@ class _CatalogPageState extends State<CatalogPage>
       );
     }
     return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: EdgeInsets.fromLTRB(
         12,
-        12,
+        topClearance + 8,
         12,
         12 + bottomNavClearance(context),
       ),
@@ -940,7 +1019,7 @@ class _CatalogPageState extends State<CatalogPage>
   List<Widget> _searchSection(String category, List<HardwareSpec> results) {
     final list = results.where((s) => s.category == category).toList();
     if (list.isEmpty) return const [];
-    return [_brandGroupCard(category, list)];
+    return [_brandGroupCard(category, list, heroPrefix: 'spec_search_$category')];
   }
 
   Widget _sectionHeader(String title) {
@@ -956,12 +1035,13 @@ class _CatalogPageState extends State<CatalogPage>
     );
   }
 
-  Widget _buildMineTab() {
+  Widget _buildMineTab(double topClearance) {
     final sections = _mineBrandSections();
     return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: EdgeInsets.fromLTRB(
         12,
-        12,
+        topClearance + 8,
         12,
         12 + bottomNavClearance(context),
       ),
@@ -975,17 +1055,20 @@ class _CatalogPageState extends State<CatalogPage>
                     ?.copyWith(fontWeight: FontWeight.bold),
               ),
             ),
-            TextButton.icon(
-              onPressed: _openCustomForm,
-              icon: const Icon(Icons.add),
-              label: const Text('自定义添加'),
+            Builder(
+              builder: (btnCtx) => TextButton.icon(
+                onPressed: () => _openCustomForm(btnCtx),
+                icon: const Icon(Icons.add),
+                label: const Text('自定义添加'),
+              ),
             ),
           ],
         ),
         if (_userSpecs.isEmpty)
           _emptyMine(context)
         else
-          for (final sec in sections) _brandGroupCard(sec.brand, sec.specs),
+          for (final sec in sections)
+            _brandGroupCard(sec.brand, sec.specs, heroPrefix: 'spec_mine'),
       ],
     );
   }
@@ -1010,20 +1093,22 @@ class _CatalogPageState extends State<CatalogPage>
     return sections;
   }
 
-  Widget _buildCategoryTab(String category) {
+  Widget _buildCategoryTab(String category, double topClearance) {
     final specs = [...kHardwareCatalog, ..._cloudSpecs]
         .where((s) => s.category == category)
         .toList();
     final sections = _brandSections(category, specs);
     return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: EdgeInsets.fromLTRB(
         12,
-        12,
+        topClearance + 8,
         12,
         12 + bottomNavClearance(context),
       ),
       children: [
-        for (final sec in sections) _brandGroupCard(sec.brand, sec.specs),
+        for (final sec in sections)
+          _brandGroupCard(sec.brand, sec.specs, heroPrefix: 'spec_$category'),
       ],
     );
   }
@@ -1060,16 +1145,35 @@ class _CatalogPageState extends State<CatalogPage>
     );
   }
 
-  Widget _specTile(BuildContext context, HardwareSpec spec) {
-    return ListTile(
-      title: Text(spec.model),
-      subtitle: Text(spec.brand),
-      trailing: Icon(Icons.chevron_right, color: context.mutedText),
-      onTap: () => _openDetail(spec),
+  Widget _specTile(
+    BuildContext context,
+    HardwareSpec spec, {
+    required String heroKey,
+  }) {
+    final theme = Theme.of(context);
+    return Builder(
+      builder: (rowCtx) => ListTile(
+        title: TextHero(
+          tag: '${heroKey}_model',
+          text: spec.model,
+          style: theme.textTheme.bodyLarge,
+        ),
+        subtitle: Text(spec.brand),
+        trailing: Icon(Icons.chevron_right, color: context.mutedText),
+        onTap: () => _openDetail(
+          spec,
+          heroKey: heroKey,
+          originContext: rowCtx,
+        ),
+      ),
     );
   }
 
-  Widget _brandGroupCard(String brand, List<HardwareSpec> specs) {
+  Widget _brandGroupCard(
+    String brand,
+    List<HardwareSpec> specs, {
+    required String heroPrefix,
+  }) {
     final theme = Theme.of(context);
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
@@ -1088,7 +1192,11 @@ class _CatalogPageState extends State<CatalogPage>
           ),
           for (var i = 0; i < specs.length; i++) ...[
             if (i > 0) const Divider(indent: 16),
-            _specTile(context, specs[i]),
+            _specTile(
+              context,
+              specs[i],
+              heroKey: '${heroPrefix}_${brand}_${i}_${specs[i].id}',
+            ),
           ],
           const SizedBox(height: 4),
         ],

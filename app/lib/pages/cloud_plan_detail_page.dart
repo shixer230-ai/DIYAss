@@ -17,12 +17,14 @@ class CloudPlanDetailPage extends StatefulWidget {
     super.key,
     required this.plan,
     this.onOpenPlanTab,
+    this.heroKey,
   });
 
   final CloudPlan plan;
 
   /// 复制到我的方案后，用户点击「去看看」时切到整机方案页的回调
   final VoidCallback? onOpenPlanTab;
+  final String? heroKey;
 
   @override
   State<CloudPlanDetailPage> createState() => _CloudPlanDetailPageState();
@@ -39,16 +41,24 @@ class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
       AuthService.instance.uid == widget.plan.owner;
 
   /// 用当前硬件库直接打开这套云方案的六维雷达图（无需先复制）
-  Future<void> _openRadar() async {
+  Future<void> _openRadar([BuildContext? originContext]) async {
     if (_openingRadar) return;
+    final origin = rectFromContext(originContext);
     setState(() => _openingRadar = true);
     try {
       final lib = await loadHardwareLibrary();
       if (!mounted) return;
+      final prefix = widget.heroKey ?? 'cloud_detail_${widget.plan.id}';
       await Navigator.push(
         context,
-        MaterialPageRoute(
-          builder: (_) => RadarChartPage(plan: widget.plan.plan, library: lib),
+        GlassPageRoute(
+          originRect: origin,
+          originRadius: kCardRadius,
+          builder: (_) => RadarChartPage(
+            plan: widget.plan.plan,
+            library: lib,
+            heroPrefix: prefix,
+          ),
         ),
       );
     } finally {
@@ -134,9 +144,16 @@ class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final plan = widget.plan;
+    final hk = widget.heroKey ?? 'cloud_detail_${plan.id}';
     return Scaffold(
-      appBar: AppBar(
-        title: Text(plan.name),
+      extendBodyBehindAppBar: true,
+      appBar: GlassAppBar(
+        title: TextHero(
+          tag: '${hk}_name',
+          text: plan.name,
+          style: theme.appBarTheme.titleTextStyle ??
+              theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+        ),
         actions: [
           if (_isOwner)
             IconButton(
@@ -146,16 +163,26 @@ class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
         ],
       ),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          glassAppBarClearance(context) + 16,
+          16,
+          24 + MediaQuery.paddingOf(context).bottom,
+        ),
         children: [
           Row(
             children: [
               Text(
                 plan.date,
-                style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                style: theme.textTheme.bodySmall
+                    ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
               ),
               const Spacer(),
-              Icon(Icons.favorite, color: context.appColors.like, size: 18),
+              Icon(
+                Icons.favorite,
+                color: context.appColors.like,
+                size: 18,
+              ),
               const SizedBox(width: 4),
               Text('${plan.likeCount}', style: theme.textTheme.bodyMedium),
             ],
@@ -194,11 +221,15 @@ class _CloudPlanDetailPageState extends State<CloudPlanDetailPage> {
               Expanded(
                 child: GlassPressFeedback(
                   clipRadius: kPillRadius,
-                  child: OutlinedButton.icon(
-                    onPressed: _openingRadar ? null : _openRadar,
-                    style: capsuleOutlinedButtonStyle(theme),
-                    icon: const Icon(Icons.radar, size: 18),
-                    label: const Text('看雷达图'),
+                  child: Builder(
+                    builder: (btnCtx) => OutlinedButton.icon(
+                      onPressed: _openingRadar
+                          ? null
+                          : () => _openRadar(btnCtx),
+                      style: capsuleOutlinedButtonStyle(theme),
+                      icon: const Icon(Icons.radar, size: 18),
+                      label: const Text('看雷达图'),
+                    ),
                   ),
                 ),
               ),

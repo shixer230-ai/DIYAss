@@ -1,34 +1,32 @@
-# aiChat 云函数（AI 分析安全代理）
+# aiChat 云函数（AI 分析 + DIYAss-Agent-1.0 极低 Token 装机）
 
-手机端不再直接调 DeepSeek，而是调这个云函数。云函数里做三件事：
+手机端不直接持有任何 API Key，所有 AI 调用与云端核价统一经此单云函数代理：
 
-1. 校验登录（未登录拒绝）
-2. 每人每天限流（默认 20 次）
-3. 用「环境变量」里的 DeepSeek Key 调 AI，把结果返回给 App
+- `general` / `reliability` / `parse`：原有整机分析与截图解析（普通用户每日 20 次，donator 每日 50 次）
+- `agent_parse`：极简自然语言需求/追问增量解析（`max_tokens: 320`，与 `agent_explain` 共享 AI 装机每日 Token 额度：普通用户 10 万 tokens/日，donator 30 万 tokens/日）
+- `agent_explain`：可选极简方案解说（`max_tokens: 192`，仅发送最终选定事实，不虚构价格和跑分）
+- `quotes`：**0 LLM Token** 批量定向核价（`market_quotes` 全局缓存 + `cloud_plans` 社区实付价 + 7 层防误抓联网抽价）
+- `chat_sync_list` / `chat_sync_save` / `chat_sync_delete`：AI 装机历史对话云端同步（服务端按登录 `uid` 强隔离，不消耗每日 AI 次数）
 
-**API Key 只存在云函数环境变量里，App 拿不到，也不会打进安装包。**
-
-## 部署步骤（云开发控制台）
+## 部署步骤（腾讯云开发控制台）
 
 1. 打开 [腾讯云开发控制台](https://console.cloud.tencent.com/tcb)，进入环境 `diyhelper-d4g1qnj5l0db7d16e`。
-2. 左侧「云函数」→「新建云函数」。
-   - 函数名填 `aiChat`（必须和 App 里调用的名字一致）。
-   - 运行环境选 **Node.js**（16 或 18 都行）。
-3. 把本目录的 `index.js` 和 `package.json` 内容粘到在线编辑器里。
-4. 配置环境变量：
-   - 键：`DEEPSEEK_API_KEY`
-   - 值：你的 DeepSeek 密钥（`sk-...`）
-5. 点「保存并部署」。
+2. 左侧「云函数」→ 找到 `aiChat`（运行环境 Node.js 16 / 18，超时时间 **60 秒**）。
+3. 直接上传本目录打包好的 `aiChat.zip`，点击「保存并部署」。
 
-## 限流用的集合
+## 环境变量
 
-限流记录写在 `ai_usage` 集合里（每人每天一条）。为了让限流真正生效：
+- 必填：
+  - `DEEPSEEK_API_KEY`：DeepSeek API 密钥
+- 选填：
+  - `DEEPSEEK_MODEL`：默认 `deepseek-chat`；若账号已切换为官方新模型可填 `deepseek-flash`（会自动为支持思考开关的模型关闭 thinking 模式以省 Token）
+  - `BOCHA_API_KEY`：博查搜索 API Key（推荐，国内直连快）
+  - `BAIDU_SEARCH_API_KEY`：百度千帆搜索 API Key
+  - `TAVILY_API_KEY`：Tavily Search API Key
+  - 未配置搜索 Key 时自动走免 Key 必应公开搜索 + `cloud_plans` 社区行情兜底
 
-1. 左侧「数据库」→「新建集合」→ 集合名 `ai_usage`。
-2. 权限选「无权限」（只有云函数能读写）。
+## 数据库集合（可选但推荐）
 
-> 这个集合即使没建，云函数也能跑（限流会静默跳过），但建议建上，否则「防滥用」形同虚设。
-
-## 排查
-
-- App 一直提示「需要登录后才能使用 AI 分析」但明明已登录：说明云函数里取用户 ID 的字段没对上。可临时在 `index.js` 的 `exports.main` 开头加一行 `console.log(JSON.stringify(context))`，到「云函数 → 日志」里看 `context` 里实际的字段名，再改 `getUid`。
+- `ai_usage`（无权限）：每日限流与同会话额度复用
+- `market_quotes`（无权限）：全局共享硬件行情缓存（GPU 6h / CPU 12h / 其它 24h）
+- `agent_chats`（无权限，由云函数按 `uid` 隔离读写）：AI 装机历史对话云端同步存储（每用户上限 20 条、单条上限 64 KB）

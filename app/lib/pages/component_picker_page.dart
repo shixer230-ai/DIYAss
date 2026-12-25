@@ -2,12 +2,13 @@ import 'package:flutter/material.dart';
 
 import '../data/hardware_catalog.dart';
 import '../data/hardware_library.dart';
-import '../data/reference_prices.dart';
 import '../models/build_plan.dart';
 import '../models/hardware_item.dart';
 import '../models/hardware_spec.dart';
 import '../storage/hardware_store.dart';
+import '../storage/market_price_store.dart';
 import '../theme/app_theme.dart';
+import '../utils/category_icons.dart';
 
 /// 为某个槽位选配件：从硬件库、清单，或手动填价格
 /// 返回 (是否清空, 配件)；null 表示取消
@@ -18,6 +19,7 @@ class ComponentPickerPage extends StatefulWidget {
     required this.category,
     required this.current,
     this.preferredSocket,
+    this.badgeHeroTag,
   });
 
   final String slotLabel;
@@ -26,6 +28,7 @@ class ComponentPickerPage extends StatefulWidget {
 
   /// 选主板时传入的 CPU 插槽（如 LGA1700 / AM5），用于把插槽匹配的主板排在前面
   final String? preferredSocket;
+  final Object? badgeHeroTag;
 
   @override
   State<ComponentPickerPage> createState() => _ComponentPickerPageState();
@@ -36,6 +39,11 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
   final _searchController = TextEditingController();
   List<HardwareItem> _items = [];
   List<HardwareSpec> _library = [];
+  List<HardwareSpec> _cachedMatching = const [];
+  List<({String brand, List<HardwareSpec> specs})> _cachedOtherSections =
+      const [];
+  List<({String brand, List<HardwareItem> items})> _cachedItemSections =
+      const [];
   String _query = '';
 
   @override
@@ -98,23 +106,25 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
     return null;
   }
 
-  /// 插槽匹配 CPU 的型号（优先展示）
-  List<HardwareSpec> get _matchingSpecs => widget.preferredSocket == null
-      ? const []
-      : _library.where((s) => _socketOf(s) == widget.preferredSocket).toList();
-
-  /// 插槽不匹配的型号（排在匹配组之后）
-  List<HardwareSpec> get _otherSpecs => widget.preferredSocket == null
-      ? _library
-      : _library.where((s) => _socketOf(s) != widget.preferredSocket).toList();
-
   Future<void> _load() async {
     final allItems = await _store.loadAll();
     final lib = await loadHardwareLibrary();
     if (!mounted) return;
+    final items = allItems.where((e) => e.category == widget.category).toList();
+    final library = lib.where((s) => s.category == widget.category).toList();
+    final socket = widget.preferredSocket;
+    final matching = socket == null
+        ? const <HardwareSpec>[]
+        : library.where((s) => _socketOf(s) == socket).toList();
+    final others = socket == null
+        ? library
+        : library.where((s) => _socketOf(s) != socket).toList();
     setState(() {
-      _items = allItems.where((e) => e.category == widget.category).toList();
-      _library = lib.where((s) => s.category == widget.category).toList();
+      _items = items;
+      _library = library;
+      _cachedMatching = matching;
+      _cachedOtherSections = _specBrandSections(others);
+      _cachedItemSections = _itemBrandSections(items);
     });
   }
 
@@ -135,8 +145,9 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
   }
 
   void _pickSpec(HardwareSpec spec) {
-    // 有收录市场参考价时自动带入（标记 isRefPrice = true），未收录则留空待填
-    final ref = lookupReferencePrice(spec.category, spec.model);
+    // 优先带入最新同步/校准行情，其次内置市场参考价（标记 isRefPrice = true），未收录则留空待填
+    final info = MarketPriceStore.instance.effectivePriceFor(spec);
+    final ref = info?.price;
     final comp = PlanComponent(
       category: spec.category,
       brand: spec.brand,
@@ -181,61 +192,104 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final topClearance = MediaQuery.paddingOf(context).top + kToolbarHeight + 64;
     return Scaffold(
-      // 列表内容延伸到按钮下方，按钮悬浮在内容之上（与底部导航一致）
-      extendBody: true,
-      appBar: AppBar(
-        title: Text('选择${widget.slotLabel}'),
-        actions: [
-          if (widget.current != null)
-            TextButton(
-              onPressed: _clear,
-              child: const Text('清空此项'),
-            ),
-        ],
-      ),
-      body: Column(
+      // 搜索框位于顶部，键盘弹出时不推起底栏并跳过整页重排
+      resizeToAvoidBottomInset: false,
+      body: Stack(
+        fit: StackFit.expand,
         children: [
-          _searchBar(),
-          Expanded(child: _searching ? _searchList(theme) : _allList(theme)),
+          _searching
+              ? _searchList(theme, topClearance)
+              : _allList(theme, topClearance),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: GlassTopChrome(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    height: kToolbarHeight,
+                    child: AppBar(
+                      primary: false,
+                      backgroundColor: Colors.transparent,
+                      surfaceTintColor: Colors.transparent,
+                      elevation: 0,
+                      scrolledUnderElevation: 0,
+                      title: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ElementHero(
+                            tag: widget.badgeHeroTag,
+                            child: CategoryBadge(category: widget.category),
+                          ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              '选择${widget.slotLabel}',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                      actions: [
+                        if (widget.current != null)
+                          TextButton(
+                            onPressed: _clear,
+                            child: const Text('清空此项'),
+                          ),
+                      ],
+                    ),
+                  ),
+                  _searchBar(),
+                ],
+              ),
+            ),
+          ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: GlassBottomChrome(
+              child: _floatingManualButton(theme),
+            ),
+          ),
         ],
       ),
-      bottomNavigationBar: _floatingManualButton(theme),
     );
   }
 
   /// 底部悬浮的「手动填写」按钮：液态玻璃材质，与底部导航同一套玻璃
   Widget _floatingManualButton(ThemeData theme) {
     final scheme = theme.colorScheme;
-    return SafeArea(
-      top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-        child: GlassPressFeedback(
-          clipRadius: kNavBarRadius,
-          child: GlassSurface(
-            radius: kNavBarRadius,
-            child: Material(
-              type: MaterialType.transparency,
-              child: InkWell(
-                borderRadius: BorderRadius.circular(kNavBarRadius),
-                onTap: _manual,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 16),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.edit, size: 20, color: scheme.primary),
-                      const SizedBox(width: 8),
-                      Text(
-                        '手动填写型号和价格',
-                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w600,
-                              color: scheme.primary,
-                            ),
-                      ),
-                    ],
-                  ),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
+      child: GlassPressFeedback(
+        clipRadius: kNavBarRadius,
+        child: GlassSurface(
+          radius: kNavBarRadius,
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(kNavBarRadius),
+              onTap: _manual,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 16),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.edit, size: 20, color: scheme.primary),
+                    const SizedBox(width: 8),
+                    Text(
+                      '手动填写型号和价格',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: scheme.primary,
+                          ),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -272,12 +326,18 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
     );
   }
 
-  Widget _allList(ThemeData theme) {
-    final matching = _matchingSpecs;
-    final others = _otherSpecs;
+  Widget _allList(ThemeData theme, double topClearance) {
+    final matching = _cachedMatching;
+    final otherSections = _cachedOtherSections;
     return ListView(
-      // 底部留出悬浮按钮高度，避免最后一项被挡住
-      padding: EdgeInsets.fromLTRB(12, 12, 12, 12 + bottomNavClearance(context)),
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      // 顶部留出标题+搜索栏、底部留出悬浮按钮高度，滚动内容平滑穿行其后方
+      padding: EdgeInsets.fromLTRB(
+        12,
+        topClearance + 10,
+        12,
+        12 + bottomNavClearance(context),
+      ),
       children: [
         _sectionTitle(theme, '从硬件库选'),
         if (_library.isEmpty)
@@ -286,9 +346,10 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
           if (matching.isNotEmpty) ...[
             _sectionTitle(theme, '匹配 CPU（插槽 ${widget.preferredSocket}）'),
             _specBrandCard(theme, '推荐', matching),
-            if (others.isNotEmpty) _sectionTitle(theme, '其它${widget.category}'),
+            if (otherSections.isNotEmpty)
+              _sectionTitle(theme, '其它${widget.category}'),
           ],
-          for (final sec in _specBrandSections(others))
+          for (final sec in otherSections)
             _specBrandCard(theme, sec.brand, sec.specs),
         ],
         const SizedBox(height: 8),
@@ -296,7 +357,7 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
         if (_items.isEmpty)
           _emptyHint(theme, "啊嘞，这里还没有「${widget.category}」 (●'◡'●)")
         else
-          for (final sec in _itemBrandSections(_items))
+          for (final sec in _cachedItemSections)
             _itemBrandCard(theme, sec.brand, sec.items),
       ],
     );
@@ -388,7 +449,7 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
     );
   }
 
-  Widget _searchList(ThemeData theme) {
+  Widget _searchList(ThemeData theme, double topClearance) {
     final lib = _visibleLibrary;
     final items = _visibleItems;
     if (lib.isEmpty && items.isEmpty) {
@@ -400,7 +461,13 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
       );
     }
     return ListView(
-      padding: EdgeInsets.fromLTRB(12, 12, 12, 12 + bottomNavClearance(context)),
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      padding: EdgeInsets.fromLTRB(
+        12,
+        topClearance + 10,
+        12,
+        12 + bottomNavClearance(context),
+      ),
       children: [
         if (lib.isNotEmpty) ...[
           _sectionTitle(theme, '硬件库'),
@@ -455,15 +522,18 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
   }
 
   Widget _specTrailing(ThemeData theme, HardwareSpec spec) {
-    final ref = lookupReferencePrice(spec.category, spec.model);
-    if (ref == null) return const Icon(Icons.chevron_right);
+    final info = MarketPriceStore.instance.effectivePriceFor(spec);
+    if (info == null) return const Icon(Icons.chevron_right);
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
-          '约 ¥${_fmt(ref)}',
+          '约 ¥${_fmt(info.price)}',
           style: theme.textTheme.bodySmall?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
+            color: info.isLive
+                ? theme.colorScheme.primary
+                : theme.colorScheme.onSurfaceVariant,
+            fontWeight: info.isLive ? FontWeight.w600 : null,
             fontFeatures: const [FontFeature.tabularFigures()],
           ),
         ),

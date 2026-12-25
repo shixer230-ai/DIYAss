@@ -16,10 +16,12 @@ class RadarChartPage extends StatefulWidget {
     super.key,
     required this.plan,
     required this.library,
+    this.heroPrefix,
   });
 
   final BuildPlan plan;
   final List<HardwareSpec> library;
+  final String? heroPrefix;
 
   @override
   State<RadarChartPage> createState() => _RadarChartPageState();
@@ -63,99 +65,143 @@ class _RadarChartPageState extends State<RadarChartPage>
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final name = widget.plan.name.isEmpty ? '未命名方案' : widget.plan.name;
+    final prefix = widget.heroPrefix;
+    final priceText = '¥${widget.plan.total.toStringAsFixed(0)}';
+    final topClearance =
+        MediaQuery.paddingOf(context).top + kToolbarHeight + kGlassSegmentedHeight;
     return Scaffold(
-      appBar: AppBar(title: const Text('雷达图')),
-      body: SafeArea(
-        // 液态玻璃分段放在非滚动区，避免滚动时模糊闪烁
-        child: Column(
-          children: [
-            GlassSegmentedBar(
-              labels: const ['性能六维', '场景六维'],
-              selectedIndex: _tab,
-              onSelected: (i) {
-                setState(() => _tab = i);
-                _controller.forward(from: 0);
-              },
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          ListView(
+            physics: const BouncingScrollPhysics(),
+            padding: EdgeInsets.fromLTRB(
+              16,
+              topClearance + 12,
+              16,
+              24 + MediaQuery.paddingOf(context).bottom,
             ),
-            Expanded(
-              child: ListView(
-                physics: const BouncingScrollPhysics(),
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
                 children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.baseline,
-                    textBaseline: TextBaseline.alphabetic,
-                    children: [
-                      Expanded(
-                        child: Text(
-                          name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleLarge?.copyWith(
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
+                  Expanded(
+                    child: TextHero(
+                      tag: prefix == null ? null : '${prefix}_name',
+                      text: name,
+                      style: theme.textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w800,
                       ),
-                      if (widget.plan.total > 0) ...[
-                        const SizedBox(width: 10),
-                        Text(
-                          '¥${widget.plan.total.toStringAsFixed(0)}',
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
-                            color: theme.colorScheme.primary,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ],
-                    ],
+                    ),
                   ),
-                  const SizedBox(height: 2),
-                  Text(
+                  if (widget.plan.total > 0) ...[
+                    const SizedBox(width: 10),
+                    Text(
+                      priceText,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: theme.colorScheme.primary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 2),
+              AnimatedSwitcher(
+                duration: const Duration(milliseconds: 200),
+                child: Align(
+                  key: ValueKey(_tab),
+                  alignment: Alignment.centerLeft,
+                  child: Text(
                     _tab == 0 ? '越靠外越好，功耗越低越满' : '越靠外越适合该场景',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
-                  const SizedBox(height: 10),
-                  _hardwareCard(theme),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    height: 360,
-                    child: AnimatedBuilder(
-                      animation: _grow,
-                      builder: (context, _) => CustomPaint(
-                        size: Size.infinite,
-                        painter: _RadarPainter(
-                          axes: _currentAxes,
-                          progress: _grow.value,
-                          scheme: theme.colorScheme,
-                          colors: context.appColors,
-                          textTheme: theme.textTheme,
-                        ),
-                      ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              _hardwareCard(theme),
+              const SizedBox(height: 8),
+              SizedBox(
+                height: 360,
+                child: AnimatedBuilder(
+                  animation: _grow,
+                  builder: (context, _) => CustomPaint(
+                    size: Size.infinite,
+                    painter: _RadarPainter(
+                      axes: _currentAxes,
+                      progress: _grow.value,
+                      scheme: theme.colorScheme,
+                      colors: context.appColors,
+                      textTheme: theme.textTheme,
                     ),
                   ),
-                  _radarKeyAndFocus(theme),
-                  if (_tab == 0) ...[
-                    const SizedBox(height: 10),
-                    _compatStatus(theme),
+                ),
+              ),
+              AnimatedSwitcher(
+                duration: const Duration(milliseconds: 220),
+                switchInCurve: Curves.easeOutCubic,
+                child: Column(
+                  key: ValueKey('details-$_tab'),
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _radarKeyAndFocus(theme),
+                    if (_tab == 0) ...[
+                      const SizedBox(height: 10),
+                      _compatStatus(theme),
+                    ],
+                    if (_visibleNotes.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      _notesSection(theme, _visibleNotes),
+                    ],
+                    const SizedBox(height: 12),
+                    AnimatedBuilder(
+                      animation: _grow,
+                      builder: (context, _) => _legendCard(theme, _grow.value),
+                    ),
+                    const SizedBox(height: 12),
+                    _explainCard(theme),
                   ],
-                  if (_visibleNotes.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    _notesSection(theme, _visibleNotes),
-                  ],
-                  const SizedBox(height: 12),
-                  AnimatedBuilder(
-                    animation: _grow,
-                    builder: (context, _) => _legendCard(theme, _grow.value),
+                ),
+              ),
+            ],
+          ),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: GlassTopChrome(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    height: kToolbarHeight,
+                    child: AppBar(
+                      primary: false,
+                      backgroundColor: Colors.transparent,
+                      surfaceTintColor: Colors.transparent,
+                      elevation: 0,
+                      scrolledUnderElevation: 0,
+                      title: const Text('雷达图'),
+                    ),
                   ),
-                  const SizedBox(height: 12),
-                  _explainCard(theme),
+                  GlassSegmentedBar(
+                    labels: const ['性能六维', '场景六维'],
+                    selectedIndex: _tab,
+                    onSelected: (i) {
+                      if (i == _tab) return;
+                      setState(() => _tab = i);
+                      _controller.forward(from: 0);
+                    },
+                  ),
                 ],
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

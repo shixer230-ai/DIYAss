@@ -2,14 +2,12 @@
 // 设计与创作：CreativeDesign ZkeRurQwQ / 蓝色大肥鱼Accomplish / 哈基米极其猫
 // 版权署名，请勿盗用
 
-import 'dart:io';
-import 'dart:ui';
-
 import 'package:flutter/material.dart';
 
 import 'cloud/auth_service.dart';
 import 'cloud/cloud_app.dart';
 import 'pages/home_shell.dart';
+import 'storage/market_price_store.dart';
 import 'theme/app_theme.dart';
 import 'theme/theme_controller.dart';
 import 'utils/notification_service.dart';
@@ -17,6 +15,7 @@ import 'utils/notification_service.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await ThemeController.instance.init();
+  await MarketPriceStore.instance.init();
   // 初始化本地通知（感谢捐赠等系统消息）
   await NotificationService.instance.init();
   // 初始化云开发（失败不阻塞启动，未就绪/未登录时再提示）
@@ -39,12 +38,13 @@ class DiyAssApp extends StatelessWidget {
           title: 'DIYAss',
           debugShowCheckedModeBanner: false,
           scrollBehavior: const _AppScrollBehavior(),
-          theme: buildLightTheme(seed: c.seed),
-          darkTheme: buildDarkTheme(seed: c.seed),
+          theme: buildLightTheme(seed: c.seed, monochrome: c.useSystemSeed),
+          darkTheme: buildDarkTheme(seed: c.seed, monochrome: c.useSystemSeed),
           themeMode: c.mode,
           builder: (context, child) => _AppBackground(
             path: c.backgroundPath,
             blur: c.backgroundBlur,
+            monochrome: c.useSystemSeed,
             child: child,
           ),
           home: const HomeShell(),
@@ -54,78 +54,29 @@ class DiyAssApp extends StatelessWidget {
   }
 }
 
-/// 全屏背景层：有自定义图时铺图可选模糊，默认呈现跟随主题色的柔和液态光晕底
+/// 全屏背景层：背景放进独立 RepaintBoundary，键盘动画与输入光标闪烁时不重绘底层模糊图
 class _AppBackground extends StatelessWidget {
   const _AppBackground({
     required this.path,
     required this.blur,
+    required this.monochrome,
     required this.child,
   });
 
   final String? path;
   final bool blur;
+  final bool monochrome;
   final Widget? child;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-
-    if (path == null) {
-      final base = Color.lerp(
-        isDark ? const Color(0xFF120F13) : const Color(0xFFFCF9FC),
-        scheme.primary,
-        isDark ? 0.04 : 0.025,
-      )!;
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          ColoredBox(color: base),
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: const Alignment(0.85, -0.82),
-                radius: 1.05,
-                colors: [
-                  scheme.primary.withValues(alpha: isDark ? 0.22 : 0.14),
-                  scheme.primary.withValues(alpha: 0),
-                ],
-              ),
-            ),
-          ),
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: const Alignment(-0.88, 0.78),
-                radius: 1.1,
-                colors: [
-                  scheme.tertiary.withValues(alpha: isDark ? 0.16 : 0.11),
-                  scheme.tertiary.withValues(alpha: 0),
-                ],
-              ),
-            ),
-          ),
-          child ?? const SizedBox.shrink(),
-        ],
-      );
-    }
-
-    Widget image = Image.file(File(path!), fit: BoxFit.cover);
-    if (blur) {
-      image = ImageFiltered(
-        imageFilter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-        child: image,
-      );
-    }
-
     return Stack(
       fit: StackFit.expand,
       children: [
-        image,
-        // 模糊开时遮罩更淡，模糊关时略重，保证文字可读
-        ColoredBox(
-          color: scheme.surface.withValues(alpha: blur ? 0.35 : 0.55),
+        AppBackdropWall(
+          path: path,
+          blur: blur,
+          monochrome: monochrome,
         ),
         child ?? const SizedBox.shrink(),
       ],

@@ -64,11 +64,18 @@ class _CustomItemFormPageState extends State<CustomItemFormPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text(_isEditing ? '编辑自定义项目' : '新建自定义项目')),
+      extendBodyBehindAppBar: true,
+      appBar: GlassAppBar(title: Text(_isEditing ? '编辑自定义项目' : '新建自定义项目')),
       body: Form(
         key: _formKey,
         child: ListView(
-          padding: const EdgeInsets.all(16),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: EdgeInsets.fromLTRB(
+            16,
+            glassAppBarClearance(context) + 16,
+            16,
+            24 + MediaQuery.paddingOf(context).bottom,
+          ),
           children: [
             GlassDropdown<String>(
               initialValue: _category,

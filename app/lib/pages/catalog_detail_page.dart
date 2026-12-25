@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 
-import '../data/reference_prices.dart';
 import '../models/hardware_item.dart';
 import '../models/hardware_spec.dart';
 import '../storage/hardware_store.dart';
+import '../storage/market_price_store.dart';
 import '../storage/user_spec_store.dart';
 import '../theme/app_theme.dart';
 import '../utils/category_icons.dart';
@@ -14,9 +14,14 @@ const _platforms = ['京东', '淘宝', '拼多多', '天猫', '其他'];
 
 /// 硬件型号详情：参数规格 + 跑分，可加入我的清单
 class CatalogDetailPage extends StatefulWidget {
-  const CatalogDetailPage({super.key, required this.spec});
+  const CatalogDetailPage({
+    super.key,
+    required this.spec,
+    this.heroKey,
+  });
 
   final HardwareSpec spec;
+  final String? heroKey;
 
   @override
   State<CatalogDetailPage> createState() => _CatalogDetailPageState();
@@ -58,7 +63,7 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
   Future<void> _edit() async {
     final updated = await Navigator.push<HardwareSpec>(
       context,
-      MaterialPageRoute(builder: (_) => UserSpecFormPage(spec: _spec)),
+      GlassPageRoute(builder: (_) => UserSpecFormPage(spec: _spec)),
     );
     if (updated == null || !mounted) return;
     setState(() {
@@ -99,12 +104,19 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final spec = _spec;
-    final refPrice = lookupReferencePrice(spec.category, spec.model);
+    final priceInfo = MarketPriceStore.instance.effectivePriceFor(spec);
+    final hk = widget.heroKey;
 
     return Scaffold(
-      appBar: AppBar(title: Text(spec.model)),
+      extendBodyBehindAppBar: true,
+      appBar: GlassAppBar(title: Text(spec.model)),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          glassAppBarClearance(context) + 16,
+          16,
+          24 + MediaQuery.paddingOf(context).bottom,
+        ),
         children: [
           Row(
             children: [
@@ -114,8 +126,9 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      spec.model,
+                    TextHero(
+                      tag: hk == null ? null : '${hk}_model',
+                      text: spec.model,
                       style: theme.textTheme.titleLarge?.copyWith(
                         fontWeight: FontWeight.bold,
                       ),
@@ -133,19 +146,19 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
               CopyModelPill(model: spec.model, brand: spec.brand),
             ],
           ),
-          if (refPrice != null) ...[
+          if (priceInfo != null) ...[
             const SizedBox(height: 16),
             Row(
               children: [
                 Text(
-                  '参考价（$kRefPriceDate）',
+                  priceInfo.sourceLabel,
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
                 const Spacer(),
                 Text(
-                  '约 ¥${refPrice.toStringAsFixed(0)}',
+                  '约 ¥${priceInfo.price.toStringAsFixed(0)}',
                   style: theme.textTheme.titleSmall?.copyWith(
                     fontWeight: FontWeight.w700,
                     color: theme.colorScheme.primary,
@@ -163,11 +176,14 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
           if (spec.benchmarks.isNotEmpty) ...[
             const SizedBox(height: 20),
             _sectionTitle(theme, '跑分'),
-            ...spec.benchmarks.map((e) => _entryRow(theme, e, emphasize: true)),
+            ...spec.benchmarks
+                .map((e) => _entryRow(theme, e, emphasize: true)),
             const SizedBox(height: 12),
             Text(
               '跑分为参考约值，因平台与驱动不同略有差异',
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
             ),
           ],
           const SizedBox(height: 24),
@@ -190,7 +206,9 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
           OutlinedButton.icon(
             onPressed: _toggleMine,
             icon: Icon(
-              _inMine ? Icons.bookmark_remove : Icons.bookmark_add_outlined,
+              _inMine
+                  ? Icons.bookmark_remove
+                  : Icons.bookmark_add_outlined,
             ),
             label: Text(_inMine ? '从「我的添加」移除' : '加入「我的添加」'),
             style: capsuleOutlinedButtonStyle(theme),
@@ -247,10 +265,10 @@ class _AddPriceDialog extends StatefulWidget {
 
 class _AddPriceDialogState extends State<_AddPriceDialog> {
   final _formKey = GlobalKey<FormState>();
-  late final double? _refPrice =
-      lookupReferencePrice(widget.spec.category, widget.spec.model);
+  late final EffectivePriceInfo? _priceInfo =
+      MarketPriceStore.instance.effectivePriceFor(widget.spec);
   late final TextEditingController _priceController = TextEditingController(
-    text: _refPrice == null ? '' : _refPrice.toStringAsFixed(0),
+    text: _priceInfo == null ? '' : _priceInfo.price.toStringAsFixed(0),
   );
   String _platform = _platforms.first;
 
@@ -285,9 +303,9 @@ class _AddPriceDialogState extends State<_AddPriceDialog> {
                   labelText: '价格（元）*',
                   prefixText: '¥ ',
                   hintText: '例如 1399',
-                  helperText: _refPrice == null
+                  helperText: _priceInfo == null
                       ? null
-                      : '已预填 $kRefPriceDate 参考价，可直接修改',
+                      : '已预填${_priceInfo.sourceLabel}，可直接修改',
                   filled: false,
                   border: const UnderlineInputBorder(),
                   enabledBorder: UnderlineInputBorder(

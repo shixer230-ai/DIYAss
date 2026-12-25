@@ -61,11 +61,21 @@ class _ShaderGlassLayerState extends State<ShaderGlassLayer> {
   /// bar actually sits on screen; this is read from the render object after
   /// layout and fed to [LiquidGlassUniforms.pack].
   Offset _origin = Offset.zero;
+  bool _syncScheduled = false;
 
   @override
   void initState() {
     super.initState();
     _load();
+  }
+
+  void _scheduleSyncOrigin() {
+    if (_syncScheduled) return;
+    _syncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncScheduled = false;
+      _syncOrigin();
+    });
   }
 
   // Keep [_origin] in sync with the bar's painted position. Runs after layout
@@ -120,9 +130,9 @@ class _ShaderGlassLayerState extends State<ShaderGlassLayer> {
 
   @override
   Widget build(BuildContext context) {
-    // The painted offset is only known after layout; re-check each frame and
-    // repack if the bar moved (rotation, scroll-minimize, keyboard inset).
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncOrigin());
+    // The painted offset is only known after layout; re-check once per frame
+    // and repack only if the bar moved.
+    _scheduleSyncOrigin();
 
     final shader = _shader;
     if (shader == null || _failed) {

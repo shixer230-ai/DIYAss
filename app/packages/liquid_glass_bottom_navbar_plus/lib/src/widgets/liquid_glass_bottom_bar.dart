@@ -211,6 +211,9 @@ class _LiquidGlassBottomBarState extends State<LiquidGlassBottomBar>
       _internalController!.dispose();
       _internalController = null;
     }
+    if (widget.items.length != oldWidget.items.length) {
+      _pill.value = _pill.value.clamp(0.0, (widget.items.length - 1).toDouble());
+    }
     if (widget.selectedIndex != oldWidget.selectedIndex) {
       _controller.select(widget.selectedIndex);
       _animatePill();
@@ -409,12 +412,12 @@ class _LiquidGlassBottomBarState extends State<LiquidGlassBottomBar>
 
   @override
   Widget build(BuildContext context) {
-    final media = MediaQuery.of(context);
-    final a11y = A11yResolver.resolve(media, widget.settings);
+    final a11y = A11yResolver.resolveOf(context, widget.settings);
     _reduceMotion = a11y.disableAnimations;
     final theme = LiquidGlassBarTheme.resolve(context, widget.theme);
-    final bottomInset =
-        widget.applyBottomInset ? media.viewPadding.bottom : 0.0;
+    final bottomInset = widget.applyBottomInset
+        ? MediaQuery.viewPaddingOf(context).bottom
+        : 0.0;
     final renderPath = GlassRendererSelector.resolve(
       a11y: a11y,
       settings: widget.settings,
@@ -557,6 +560,7 @@ class _LiquidGlassBottomBarState extends State<LiquidGlassBottomBar>
                             selectedIconColor: theme.selectedIconColor!,
                             labelStyle: theme.labelStyle!,
                             selectedLabelStyle: theme.selectedLabelStyle!,
+                            subtitleStyle: theme.subtitleStyle,
                             disableAnimations: a11y.disableAnimations,
                             onTap: () => _handleTap(i),
                             onPressDown: (local) {

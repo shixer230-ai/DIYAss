@@ -13,6 +13,7 @@ class AiAnalysisPage extends StatefulWidget {
     required this.title,
     required this.prompt,
     this.mode = 'general',
+    this.titleHeroTag,
   });
 
   /// 方案名（用于标题）
@@ -23,6 +24,7 @@ class AiAnalysisPage extends StatefulWidget {
 
   /// 分析类型：'general'（常规）或 'reliability'（可靠性）
   final String mode;
+  final Object? titleHeroTag;
 
   @override
   State<AiAnalysisPage> createState() => _AiAnalysisPageState();
@@ -147,9 +149,19 @@ class _AiAnalysisPageState extends State<AiAnalysisPage> {
     final finishedEmpty = !_running && _error == null && _text.isEmpty;
     final cursor = _running && _cursorOn ? '▍' : '';
     return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          '${widget.mode == 'reliability' ? '可靠性分析' : 'AI 分析'}  ${widget.title}',
+      extendBodyBehindAppBar: true,
+      appBar: GlassAppBar(
+        title: Row(
+          children: [
+            Text(widget.mode == 'reliability' ? '可靠性分析  ' : 'AI 分析  '),
+            Expanded(
+              child: TextHero(
+                tag: widget.titleHeroTag,
+                text: widget.title,
+                style: theme.appBarTheme.titleTextStyle,
+              ),
+            ),
+          ],
         ),
       ),
       body: Column(
@@ -159,7 +171,12 @@ class _AiAnalysisPageState extends State<AiAnalysisPage> {
               controller: _scroll,
               child: SingleChildScrollView(
                 controller: _scroll,
-                padding: const EdgeInsets.all(16),
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  glassAppBarClearance(context) + 16,
+                  16,
+                  24 + MediaQuery.paddingOf(context).bottom,
+                ),
                 child: _error != null
                     ? _errorView(theme)
                     : Text(

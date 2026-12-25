@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:cloudbase_flutter/cloudbase_flutter.dart';
 
+import '../agent/agent_chat_models.dart';
 import '../models/build_plan.dart';
 import '../models/cloud_plan.dart';
 import '../models/custom_item.dart';
@@ -304,5 +305,83 @@ class CloudSync {
       return b.createdAt.compareTo(a.createdAt);
     });
     return list;
+  }
+
+  /// 上传单条 AI 装机历史对话到云函数（按登录 uid 隔离，不消耗 AI 额度）
+  static Future<bool> uploadAgentChat(AgentChatThread thread) async {
+    if (!CloudApp.isReady || !AuthService.instance.isLoggedIn) return false;
+    final res = await CloudApp.app.callFunction(
+      name: 'aiChat',
+      data: {
+        'v': 1,
+        'mode': 'chat_sync_save',
+        'data': {'chat': thread.toJson()},
+      },
+    );
+    if (!res.isSuccess) {
+      throw Exception(res.message ?? '云端同步失败');
+    }
+    final map = _parseResult(res.result);
+    final error = map['error'];
+    final ver = asInt(map['agentVersion']);
+    if (ver < 4) {
+      if (error is String && error.contains('登录')) throw Exception(error);
+      return false;
+    }
+    if (error is String && error.isNotEmpty) throw Exception(error);
+    return map['ok'] == true;
+  }
+
+  /// 拉取当前用户的云端 AI 装机历史对话；云函数尚未升级时返回 null 静默降级为本地模式
+  static Future<List<AgentChatThread>?> downloadAgentChats() async {
+    if (!CloudApp.isReady || !AuthService.instance.isLoggedIn) return null;
+    final res = await CloudApp.app.callFunction(
+      name: 'aiChat',
+      data: {
+        'v': 1,
+        'mode': 'chat_sync_list',
+      },
+    );
+    if (!res.isSuccess) {
+      throw Exception(res.message ?? '拉取云端对话失败');
+    }
+    final map = _parseResult(res.result);
+    final error = map['error'];
+    final ver = asInt(map['agentVersion']);
+    if (ver < 4) {
+      if (error is String && error.contains('登录')) throw Exception(error);
+      return null;
+    }
+    if (error is String && error.isNotEmpty) throw Exception(error);
+    return asList(map['chats'])
+        .whereType<Map>()
+        .map((e) => AgentChatThread.fromJson(Map<String, dynamic>.from(e)))
+        .where((t) => t.messages.isNotEmpty)
+        .toList();
+  }
+
+  /// 删除当前用户在云端的指定 AI 对话记录
+  static Future<bool> deleteAgentChat(String chatId) async {
+    if (!CloudApp.isReady || !AuthService.instance.isLoggedIn) return false;
+    final res = await CloudApp.app.callFunction(
+      name: 'aiChat',
+      data: {
+        'v': 1,
+        'mode': 'chat_sync_delete',
+        'data': {'id': chatId},
+      },
+    );
+    if (!res.isSuccess) {
+      throw Exception(res.message ?? '云端删除失败');
+    }
+    final map = _parseResult(res.result);
+    final error = map['error'];
+    final ver = asInt(map['agentVersion']);
+    if (ver < 4) {
+      if (error is String && error.contains('登录')) throw Exception(error);
+      return false;
+    }
+    if (error is String && error.isNotEmpty) throw Exception(error);
+    return map['ok'] == true;
   }
 }

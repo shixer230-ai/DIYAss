@@ -459,5 +459,69 @@ void main() {
       expect(focus.highlights.any((a) => a.label == '网游'), isTrue);
       expect(focus.headline, contains('偏重'));
     });
+
+    test('垃圾佬二手/寨板/矿卡整机按老化风险下调稳定性，现代全新主机不受影响', () {
+      // 现代全新主机稳定性保持 100%
+      final modern = buildPlan(
+        cpuBrand: 'Intel',
+        cpuModel: '酷睿 i5-14400F',
+        gpuBrand: 'Intel',
+        gpuModel: 'Arc B580 12GB',
+        mbBrand: '微星',
+        mbModel: 'PRO B660M-G DDR4',
+        ramBrand: '光威',
+        ramModel: '天策 DDR4-3200 16GB（8G×2）',
+        psuBrand: '玄武',
+        psuModel: '玄武 650K 金牌',
+        price: 5300,
+      );
+      final modernStab = computeRadarSummary(modern, kHardwareCatalog)
+          .capAxes
+          .firstWhere((a) => a.label == '稳定性');
+      expect(modernStab.score, closeTo(1.0, 1e-6));
+
+      // 普通 500 元垃圾佬：二手拆机电源 + 老平台 + 矿潮老卡，稳定性应明显低于 60%
+      final salvage = BuildPlan(
+        name: '500元垃圾佬',
+        components: {
+          'cpu': PlanComponent(category: 'CPU', brand: 'Intel', model: '酷睿 i5-4590', price: 38, platform: ''),
+          'gpu': PlanComponent(category: '显卡', brand: 'AMD', model: 'Radeon RX 570', price: 145, platform: ''),
+          'motherboard': PlanComponent(category: '主板', brand: '华硕', model: 'B85M-G', price: 75, platform: ''),
+          'ram': PlanComponent(category: '内存', brand: '芝奇', model: 'Ripjaws X DDR3-2133 16GB（8G×2）', price: 75, platform: ''),
+          'psu': PlanComponent(category: '电源', brand: '拆机', model: '二手拆机 400W 额定电源（淘金）', price: 45, platform: ''),
+          'case': PlanComponent(category: '机箱', brand: '淘金', model: '二手铁皮 M-ATX 机箱（淘金）', price: 25, platform: ''),
+        },
+        storages: [
+          PlanComponent(category: '硬盘', brand: '淘金', model: '二手清仓 128GB SATA 固态', price: 28, platform: ''),
+        ],
+      );
+      final salvSum = computeRadarSummary(salvage, kHardwareCatalog);
+      final salvStab = salvSum.capAxes.firstWhere((a) => a.label == '稳定性');
+      expect(salvStab.score, lessThan(0.55));
+      expect(salvStab.score, greaterThan(0.25));
+      expect(salvStab.beatsRef, isFalse);
+      expect(salvSum.notes.any((n) => n.contains('老化与质保风险')), isTrue);
+
+      // 极限炸机（X99 寨板 + 洋垃圾 E5 + 裸机鞋盒架）稳定性进一步更低
+      final extreme = BuildPlan(
+        name: '500元极限炸机',
+        components: {
+          'cpu': PlanComponent(category: 'CPU', brand: 'Intel', model: '至强 E5-2666 V3', price: 45, platform: ''),
+          'gpu': PlanComponent(category: '显卡', brand: 'AMD', model: 'Radeon RX 470', price: 115, platform: ''),
+          'motherboard': PlanComponent(category: '主板', brand: '华南金牌', model: 'X99-8M-F（寨板）', price: 165, platform: ''),
+          'ram': PlanComponent(category: '内存', brand: '三星', model: 'DDR4-2133 ECC 16GB（服务器拆机）', price: 65, platform: ''),
+          'psu': PlanComponent(category: '电源', brand: '拆机', model: '二手拆机 400W 额定电源（淘金）', price: 45, platform: ''),
+          'case': PlanComponent(category: '机箱', brand: '淘金', model: '开放式裸机鞋盒架（淘金）', price: 10, platform: ''),
+        },
+        storages: [
+          PlanComponent(category: '硬盘', brand: '淘金', model: '二手清仓 128GB SATA 固态', price: 28, platform: ''),
+        ],
+      );
+      final extStab = computeRadarSummary(extreme, kHardwareCatalog)
+          .capAxes
+          .firstWhere((a) => a.label == '稳定性');
+      expect(extStab.score, lessThan(salvStab.score));
+      expect(extStab.score, lessThanOrEqualTo(0.40));
+    });
   });
 }

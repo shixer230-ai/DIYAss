@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../agent/plan_diff.dart';
 import '../ai/ai_analysis.dart';
 import '../ai/img_import.dart';
 import '../analysis/compat_check.dart';
@@ -18,6 +19,7 @@ import '../theme/app_theme.dart';
 import '../utils/category_icons.dart';
 import '../utils/copy_model.dart';
 import 'ai_analysis_page.dart';
+import 'build_agent_page.dart';
 import 'component_picker_page.dart';
 import 'profile_page.dart' show configText;
 import 'radar_chart_page.dart';
@@ -58,11 +60,18 @@ class BuildPlanPage extends StatefulWidget {
 }
 
 class _BuildPlanPageState extends State<BuildPlanPage>
-    with AutomaticKeepAliveClientMixin {
+    with AutomaticKeepAliveClientMixin, SingleTickerProviderStateMixin {
   final _store = BuildPlanStore();
   List<BuildPlan> _plans = [];
   String? _currentId;
   bool _loading = true;
+
+  // 列表与详情同页固定 Stack + 单控制器容器展开，根治 AnimatedSwitcher 双透明层重叠
+  final _bodyKey = GlobalKey();
+  late final AnimationController _detailCtrl;
+  BuildPlan? _closingPlan;
+  Rect? _originRect;
+  Offset _bodyGlobalOrigin = Offset.zero;
 
   // 云同步防连点
   bool _syncing = false;
@@ -84,6 +93,12 @@ class _BuildPlanPageState extends State<BuildPlanPage>
   // 硬件库（预置 + 我的添加），用于计算默认的 CPU+显卡 功耗
   List<HardwareSpec> _library = [];
 
+  // 按配件型号签名缓存兼容检查与自动功耗，避免输入价格时逐字重跑全库匹配
+  String? _compatCacheKey;
+  List<CompatIssue> _compatCache = const [];
+  String? _powerCacheKey;
+  double? _powerCache;
+
   @override
   bool get wantKeepAlive => true;
 
@@ -98,7 +113,31 @@ class _BuildPlanPageState extends State<BuildPlanPage>
   @override
   void initState() {
     super.initState();
+    _detailCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 340),
+      reverseDuration: const Duration(milliseconds: 240),
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.dismissed && mounted) {
+          setState(() => _closingPlan = null);
+        }
+      });
     _load();
+  }
+
+  @override
+  void dispose() {
+    _detailCtrl.dispose();
+    super.dispose();
+  }
+
+  Offset _measureBodyOrigin() {
+    final bodyBox = _bodyKey.currentContext?.findRenderObject();
+    if (bodyBox is RenderBox && bodyBox.hasSize) {
+      final o = bodyBox.localToGlobal(Offset.zero);
+      if (o.isFinite) return o;
+    }
+    return Offset.zero;
   }
 
   @override
@@ -114,12 +153,21 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     final pending = await _store.loadPendingDeleteIds();
     final lib = await loadHardwareLibrary();
     if (!mounted) return;
+    final hasCurrent =
+        currentId != null && plans.any((p) => p.id == currentId);
     setState(() {
       _plans = plans;
-      _currentId = currentId;
+      _currentId = hasCurrent ? currentId : null;
+      _closingPlan = null;
       _pendingDeletes = pending;
       _library = lib;
       _loading = false;
+      if (hasCurrent) {
+        _bodyGlobalOrigin = _measureBodyOrigin();
+        _detailCtrl.value = 1.0;
+      } else {
+        _detailCtrl.value = 0.0;
+      }
     });
 
     // 已登录时自动从云同步（替代原先手动点「从云恢复」按钮）
@@ -155,11 +203,15 @@ class _BuildPlanPageState extends State<BuildPlanPage>
         ),
       );
     setState(() {
+      _originRect = null;
+      _bodyGlobalOrigin = _measureBodyOrigin();
+      _closingPlan = null;
       _plans.add(plan);
       _currentId = plan.id;
       _editSnapshot = _copyPlan(plan);
       _dirty = false;
     });
+    _detailCtrl.forward(from: 0.0);
     await _store.saveAll(_plans);
     await _store.saveCurrentId(plan.id);
   }
@@ -173,13 +225,55 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     await _openPlan(plan);
   }
 
-  Future<void> _openPlan(BuildPlan plan) async {
+  /// 打开硬件组装智能体：提需求 → 查行情与本地库 → 六维循环验证 → 采纳进详情
+  Future<void> _openBuildAgent({
+    String? initialPrompt,
+    BuildContext? originContext,
+  }) async {
+    final plan = await Navigator.push<BuildPlan>(
+      context,
+      GlassPageRoute(
+        originRect: rectFromContext(originContext),
+        originRadius: kCardRadius,
+        builder: (_) => BuildAgentPage(initialPrompt: initialPrompt),
+      ),
+    );
+    if (plan == null || !mounted) return;
+    await _load();
+    if (!mounted) return;
+    await _openPlan(plan);
+  }
+
+  Future<void> _openPlan(BuildPlan plan, {BuildContext? originContext}) async {
+    Rect? originRect;
+    final bodyOrigin = _measureBodyOrigin();
+    if (originContext != null && originContext.mounted) {
+      final rowBox = originContext.findRenderObject();
+      final bodyBox = _bodyKey.currentContext?.findRenderObject();
+      if (rowBox is RenderBox &&
+          bodyBox is RenderBox &&
+          rowBox.hasSize &&
+          bodyBox.hasSize &&
+          bodyBox.size.height > 0) {
+        final topLeft = bodyBox.globalToLocal(
+          rowBox.localToGlobal(Offset.zero),
+        );
+        final rect = topLeft & rowBox.size;
+        if (rect.isFinite && !rect.isEmpty) {
+          originRect = rect;
+        }
+      }
+    }
     setState(() {
+      _originRect = originRect;
+      _bodyGlobalOrigin = bodyOrigin;
+      _closingPlan = null;
       _currentId = plan.id;
       _editSnapshot = _copyPlan(plan);
       _dirty = false;
       _selectedForDelete.clear();
     });
+    _detailCtrl.forward(from: 0.0);
     await _store.saveCurrentId(plan.id);
   }
 
@@ -189,11 +283,18 @@ class _BuildPlanPageState extends State<BuildPlanPage>
       return;
     }
     if (_dirty) {
+      final planForDiff = _current;
+      final editDiff = (planForDiff != null && _editSnapshot != null)
+          ? computePlanDiff(before: _editSnapshot!, after: planForDiff)
+          : null;
+      final confirmMsg = (editDiff != null && editDiff.hasChanges)
+          ? '本次变动：${editDiff.compactSummary}，要保存吗？'
+          : '有未保存的修改，要保存吗？';
       final action = await showDialog<String>(
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('是否保存修改'),
-          content: const Text('有未保存的修改，要保存吗？'),
+          content: Text(confirmMsg),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context, 'discard'),
@@ -219,10 +320,18 @@ class _BuildPlanPageState extends State<BuildPlanPage>
         }
       }
     }
+    final closing = _current;
     setState(() {
+      _closingPlan = closing;
+      _bodyGlobalOrigin = _measureBodyOrigin();
       _currentId = null;
       _dirty = false;
     });
+    if (closing != null && _detailCtrl.value > 0.0) {
+      _detailCtrl.reverse();
+    } else {
+      setState(() => _closingPlan = null);
+    }
     await _store.saveCurrentId(null);
   }
 
@@ -279,7 +388,11 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     setState(() {
       _selectedForDelete.clear();
       _plans.removeWhere((p) => p.id == plan.id);
-      if (_currentId == plan.id) _currentId = null;
+      if (_currentId == plan.id) {
+        _currentId = null;
+        _closingPlan = null;
+        _detailCtrl.value = 0.0;
+      }
     });
     await _store.saveAll(_plans);
     await _store.saveCurrentId(_currentId);
@@ -330,12 +443,12 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     });
   }
 
-  Future<void> _pick(BuildSlot slot) async {
+  Future<void> _pick(BuildSlot slot, {BuildContext? originContext}) async {
     final plan = _current;
     if (plan == null) return;
     final result = await Navigator.push<(bool, PlanComponent?)>(
       context,
-      MaterialPageRoute(
+      GlassPageRoute(
         builder: (_) => ComponentPickerPage(
           slotLabel: slot.label,
           category: slot.category,
@@ -447,12 +560,12 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     });
   }
 
-  Future<void> _pickStorage() async {
+  Future<void> _pickStorage({BuildContext? originContext}) async {
     final plan = _current;
     if (plan == null) return;
     final result = await Navigator.push<(bool, PlanComponent?)>(
       context,
-      MaterialPageRoute(
+      GlassPageRoute(
         builder: (_) => const ComponentPickerPage(
           slotLabel: '硬盘',
           category: '硬盘',
@@ -666,8 +779,34 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     }
   }
 
+  String _partsSignature(BuildPlan plan) {
+    final keys = plan.components.keys.toList()..sort();
+    final b = StringBuffer('${plan.id}|${_library.length}');
+    for (final k in keys) {
+      final c = plan.components[k]!;
+      b.write('|$k:${c.category}:${c.model}');
+    }
+    return b.toString();
+  }
+
   /// 自动的 CPU+显卡 功耗（匹配不到返回 null）
-  double? _autoPower(BuildPlan plan) => totalPower(plan, _library);
+  double? _autoPower(BuildPlan plan) {
+    final key = _partsSignature(plan);
+    if (_powerCacheKey != key) {
+      _powerCacheKey = key;
+      _powerCache = totalPower(plan, _library);
+    }
+    return _powerCache;
+  }
+
+  List<CompatIssue> _compatIssues(BuildPlan plan) {
+    final key = _partsSignature(plan);
+    if (_compatCacheKey != key) {
+      _compatCacheKey = key;
+      _compatCache = checkCompatibility(plan, _library);
+    }
+    return _compatCache;
+  }
 
   /// 读取当前方案 CPU 的插槽（如 LGA1700 / AM5），用于主板筛选；找不到返回 null
   String? _cpuSocket(BuildPlan plan) {
@@ -713,87 +852,164 @@ class _BuildPlanPageState extends State<BuildPlanPage>
       p == p.roundToDouble() ? p.toStringAsFixed(0) : p.toStringAsFixed(2);
 
   Widget _planTitle(BuildContext context, BuildPlan plan) {
-    return Text(
-      _planName(plan),
-      overflow: TextOverflow.ellipsis,
+    final theme = Theme.of(context);
+    return TextHero(
+      tag: 'bp_plan_${plan.id}_name',
+      text: _planName(plan),
+      style: theme.appBarTheme.titleTextStyle ??
+          theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+    );
+  }
+
+  Widget _buildPlanDetail(BuildContext context, BuildPlan plan) {
+    return KeyedSubtree(
+      key: ValueKey('plan-detail-${plan.id}'),
+      child: NestedScrollView(
+        headerSliverBuilder: (context, innerBoxIsScrolled) => [
+          SliverAppBar(
+            pinned: false,
+            floating: false,
+            backgroundColor: Colors.transparent,
+            surfaceTintColor: Colors.transparent,
+            leading: IconButton(
+              onPressed: _backToList,
+              tooltip: '返回方案列表',
+              icon: const Icon(Icons.arrow_back),
+            ),
+            title: _planTitle(context, plan),
+            actions: [
+              PopupMenuButton<String>(
+                tooltip: '更多',
+                onSelected: (v) {
+                  if (v == 'publish') _publishPlan(plan);
+                  if (v == 'clear') _clearAll();
+                },
+                itemBuilder: (_) => [
+                  PopupMenuItem(
+                    value: 'publish',
+                    enabled: !_publishing,
+                    child: const Text('上传到云方案'),
+                  ),
+                  if (plan.components.isNotEmpty || plan.storages.isNotEmpty)
+                    const PopupMenuItem(
+                      value: 'clear',
+                      child: Text('清空方案'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ],
+        body: _planBody(plan),
+      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final plan = _current;
+    final activePlan = _current ?? _closingPlan;
+    final screenSize = MediaQuery.sizeOf(context);
+    final listView = _folderList(context);
+    final detailView =
+        activePlan == null ? null : _buildPlanDetail(context, activePlan);
+
     return Scaffold(
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : NestedScrollView(
-              headerSliverBuilder: (context, innerBoxIsScrolled) => [
-                SliverAppBar(
-                  pinned: false,
-                  floating: false,
-                  backgroundColor: Colors.transparent,
-                  surfaceTintColor: Colors.transparent,
-                  // 编辑态显示返回按钮（回到文件夹列表）；列表态不显示
-                  leading: plan == null
-                      ? null
-                      : IconButton(
-                          onPressed: _backToList,
-                          tooltip: '返回方案列表',
-                          icon: const Icon(Icons.arrow_back),
-                        ),
-                  title: plan == null
-                      ? const Text('整机方案')
-                      : _planTitle(context, plan),
-                  actions: [
-                    if (plan == null)
-                      IconButton(
-                        onPressed: _createPlan,
-                        tooltip: '新建方案',
-                        icon: const Icon(Icons.add),
-                      ),
-                    if (plan != null)
-                      PopupMenuButton<String>(
-                        tooltip: '更多',
-                        onSelected: (v) {
-                          if (v == 'publish') _publishPlan(plan);
-                          if (v == 'clear') _clearAll();
-                        },
-                        itemBuilder: (_) => [
-                          PopupMenuItem(
-                            value: 'publish',
-                            enabled: !_publishing,
-                            child: const Text('上传到云方案'),
+          : KeyedSubtree(
+              key: _bodyKey,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  // 列表层：详情完全展开后用二值 Opacity(0) 零绘制且保活布局，返回首帧零重排卡顿
+                  AnimatedBuilder(
+                    animation: _detailCtrl,
+                    child: RepaintBoundary(child: listView),
+                    builder: (context, child) {
+                      final p = _detailCtrl.value;
+                      final hidden = activePlan != null && p >= 0.999;
+                      return TickerMode(
+                        enabled: !hidden,
+                        child: IgnorePointer(
+                          ignoring: activePlan != null && p > 0.0,
+                          child: Opacity(
+                            opacity: hidden ? 0.0 : 1.0,
+                            child: child,
                           ),
-                          if (plan.components.isNotEmpty ||
-                              plan.storages.isNotEmpty)
-                            const PopupMenuItem(
-                              value: 'clear',
-                              child: Text('清空方案'),
-                            ),
-                        ],
+                        ),
+                      );
+                    },
+                  ),
+                  if (detailView != null)
+                    Positioned.fill(
+                      child: LayoutBuilder(
+                        builder: (ctx, box) {
+                          final w = box.maxWidth.isFinite && box.maxWidth > 0
+                              ? box.maxWidth
+                              : screenSize.width;
+                          final fallbackOrigin = Rect.fromLTWH(
+                            16,
+                            48,
+                            (w - 32).clamp(120, w),
+                            88,
+                          );
+                          return ContainerBloom(
+                            animation: _detailCtrl,
+                            originRect: _originRect ?? fallbackOrigin,
+                            originRadius: kInnerRadius,
+                            localOrigin: _bodyGlobalOrigin,
+                            screenSize: screenSize,
+                            topContentInset: MediaQuery.paddingOf(context).top,
+                            child: detailView,
+                          );
+                        },
                       ),
-                  ],
-                ),
-              ],
-              body: plan == null ? _folderList(context) : _planBody(plan),
+                    ),
+                ],
+              ),
             ),
     );
   }
 
-  /// 方案列表：顶部是图片导入入口，下面所有方案放进同一个面板
+  /// 方案列表分区：顶部 AI 装机主入口 → 快捷工具行 → 我的方案列表
   Widget _folderList(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     return ListView(
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
       padding: EdgeInsets.fromLTRB(
-        12,
-        4,
-        12,
-        12 + bottomNavClearance(context),
+        14,
+        MediaQuery.paddingOf(context).top + 10,
+        14,
+        16 + bottomNavClearance(context),
       ),
       children: [
-        _imageImportEntry(context),
+        _aiAgentHero(context),
+        _secondaryActions(context),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 18, 4, 10),
+          child: Row(
+            children: [
+              Text(
+                '我的方案',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '${_plans.length} 套',
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ),
         if (_plans.isNotEmpty)
           Card(
             margin: EdgeInsets.zero,
@@ -805,64 +1021,240 @@ class _BuildPlanPageState extends State<BuildPlanPage>
                 ],
               ],
             ),
+          )
+        else
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 12),
+            child: Text(
+              '还没有方案，试试上面的 AI 装机或图片导入',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
           ),
       ],
     );
   }
 
-  Widget _imageImportEntry(BuildContext context) {
+  /// 首页唯一重点主入口：AI 装机主推卡 + 三个无框快捷直达词
+  Widget _aiAgentHero(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 14),
-      child: GlassPressFeedback(
-        clipRadius: kPillRadius,
-        child: GlassSurface(
-          radius: kPillRadius,
-          child: Material(
-            type: MaterialType.transparency,
-            child: InkWell(
-              borderRadius: BorderRadius.circular(kPillRadius),
-              onTap: _importFromImage,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.document_scanner_outlined,
-                      size: 20,
-                      color: scheme.primary,
+    final isDark = theme.brightness == Brightness.dark;
+    final fillTop = Color.alphaBlend(
+      scheme.primary.withValues(alpha: isDark ? 0.24 : 0.14),
+      scheme.surface.withValues(alpha: isDark ? 0.68 : 0.86),
+    );
+    final fillBottom = Color.alphaBlend(
+      scheme.primary.withValues(alpha: isDark ? 0.10 : 0.05),
+      scheme.surface.withValues(alpha: isDark ? 0.56 : 0.74),
+    );
+    const starters = [
+      ('6000 元 2K 3A', '预算 6000，2K 玩黑神话和 3A 单机'),
+      ('4500 元网游', '预算 4500，高帧率打 CS2 和无畏契约'),
+      ('500 元垃圾佬', '预算 500，垃圾佬图拉丁神机'),
+    ];
+
+    return Builder(
+      builder: (heroCtx) => GlassPressFeedback(
+        clipRadius: kCardRadius,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(kCardRadius),
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [fillTop, fillBottom],
+            ),
+            border: Border.all(
+              color: scheme.primary.withValues(alpha: isDark ? 0.34 : 0.24),
+              width: 0.85,
+            ),
+            boxShadow: isDark
+                ? null
+                : [
+                    BoxShadow(
+                      color: scheme.primary.withValues(alpha: 0.08),
+                      blurRadius: 20,
+                      offset: const Offset(0, 8),
                     ),
-                    const SizedBox(width: 10),
-                    Text(
-                      '图片导入',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                        color: scheme.primary,
+                  ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(kCardRadius),
+            child: Material(
+              type: MaterialType.transparency,
+              child: InkWell(
+                splashFactory: NoSplash.splashFactory,
+                highlightColor: Colors.transparent,
+                onTap: () => _openBuildAgent(originContext: heroCtx),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 18, 16, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          ElementHero(
+                            tag: 'hero_ai_agent_brand',
+                            alignment: Alignment.centerLeft,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.auto_awesome,
+                                  size: 22,
+                                  color: scheme.primary,
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  'AI 装机',
+                                  style: theme.textTheme.titleLarge?.copyWith(
+                                    fontWeight: FontWeight.w800,
+                                    color: scheme.onSurface,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const Spacer(),
+                          Text(
+                            '去配单',
+                            style: theme.textTheme.labelLarge?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              color: scheme.primary,
+                            ),
+                          ),
+                          const SizedBox(width: 2),
+                          Icon(
+                            Icons.arrow_forward_rounded,
+                            size: 18,
+                            color: scheme.primary,
+                          ),
+                        ],
                       ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        '识别电商截图生成方案',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
+                      const SizedBox(height: 6),
+                      Text(
+                        '说预算和用途，自动配单并做六维校验',
+                        style: theme.textTheme.bodyMedium?.copyWith(
                           color: scheme.onSurfaceVariant,
                         ),
                       ),
-                    ),
-                    Icon(
-                      Icons.chevron_right,
-                      size: 20,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ],
+                      const SizedBox(height: 14),
+                      Divider(
+                        height: 1,
+                        thickness: 0.5,
+                        color: scheme.primary.withValues(alpha: 0.16),
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          for (var i = 0; i < starters.length; i++) ...[
+                            if (i > 0)
+                              Container(
+                                width: 0.5,
+                                height: 12,
+                                color: scheme.primary.withValues(alpha: 0.22),
+                              ),
+                            Expanded(
+                              child: TextButton(
+                                onPressed: () => _openBuildAgent(
+                                  initialPrompt: starters[i].$2,
+                                  originContext: heroCtx,
+                                ),
+                                style: TextButton.styleFrom(
+                                  foregroundColor: scheme.primary,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 8,
+                                  ),
+                                  minimumSize: const Size(0, 38),
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  splashFactory: NoSplash.splashFactory,
+                                ),
+                                child: Text(
+                                  starters[i].$1,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelMedium?.copyWith(
+                                    color: scheme.primary,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  /// 次级工具行：图片导入与新建空白，不套框不抢主入口视觉
+  Widget _secondaryActions(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+
+    Widget action({
+      required IconData icon,
+      required String label,
+      required VoidCallback onTap,
+    }) {
+      return Expanded(
+        child: InkWell(
+          borderRadius: BorderRadius.circular(kInnerRadius),
+          splashFactory: NoSplash.splashFactory,
+          highlightColor: Colors.transparent,
+          onTap: onTap,
+          child: SizedBox(
+            height: 48,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(icon, size: 18, color: scheme.onSurfaceVariant),
+                const SizedBox(width: 8),
+                Text(
+                  label,
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: scheme.onSurface,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Row(
+        children: [
+          action(
+            icon: Icons.document_scanner_outlined,
+            label: '图片导入',
+            onTap: _importFromImage,
+          ),
+          Container(
+            width: 0.5,
+            height: 16,
+            color: scheme.outlineVariant.withValues(alpha: 0.55),
+          ),
+          action(
+            icon: Icons.add_rounded,
+            label: '新建方案',
+            onTap: _createPlan,
+          ),
+        ],
       ),
     );
   }
@@ -880,66 +1272,69 @@ class _BuildPlanPageState extends State<BuildPlanPage>
 
   Widget _folderRow(BuildContext context, BuildPlan plan) {
     final theme = Theme.of(context);
-    return InkWell(
-      onTap: () => _openPlan(plan),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 14, 4, 14),
-        child: Row(
-          children: [
-            Icon(
-              Icons.folder,
-              color: theme.colorScheme.primary,
-              size: 28,
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    _planName(plan),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    _planSubtitle(plan),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall
-                        ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              '¥${_fmt(plan.total)}',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
+    return Builder(
+      builder: (rowCtx) => InkWell(
+        onTap: () => _openPlan(plan, originContext: rowCtx),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 4, 14),
+          child: Row(
+            children: [
+              Icon(
+                Icons.folder,
                 color: theme.colorScheme.primary,
-                fontFeatures: const [FontFeature.tabularFigures()],
+                size: 28,
               ),
-            ),
-            PopupMenuButton<String>(
-              tooltip: '更多',
-              onSelected: (v) {
-                if (v == 'rename') _rename(plan);
-                if (v == 'delete') _delete(plan);
-              },
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 'rename', child: Text('重命名')),
-                PopupMenuItem(value: 'delete', child: Text('删除')),
-              ],
-              icon: Icon(
-                Icons.more_vert,
-                color: theme.colorScheme.onSurfaceVariant,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _planName(plan),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      _planSubtitle(plan),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+              const SizedBox(width: 8),
+              Text(
+                '¥${_fmt(plan.total)}',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: theme.colorScheme.primary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+              PopupMenuButton<String>(
+                tooltip: '更多',
+                onSelected: (v) {
+                  if (v == 'rename') _rename(plan);
+                  if (v == 'delete') _delete(plan);
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: 'rename', child: Text('重命名')),
+                  PopupMenuItem(value: 'delete', child: Text('删除')),
+                ],
+                icon: Icon(
+                  Icons.more_vert,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -952,6 +1347,7 @@ class _BuildPlanPageState extends State<BuildPlanPage>
             s.key == 'storage' ? plan.storages.isNotEmpty : plan[s.key] != null)
         .length;
     return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
@@ -962,12 +1358,14 @@ class _BuildPlanPageState extends State<BuildPlanPage>
         12 + bottomNavClearance(context),
       ),
       children: [
-        _totalLine(theme, filled, plan.total),
+        _totalLine(theme, plan, filled, plan.total),
         if (_selectingDelete)
           _selectionDeleteBar(theme)
         else
           _quickActionsBar(theme, plan),
         if (plan.hasRefPrices && !_selectingDelete) _refPriceBanner(theme),
+        if (_dirty && _editSnapshot != null && !_selectingDelete)
+          _editDiffCard(theme, plan),
         _compatCard(theme, plan),
         const SizedBox(height: 4),
         _slotsCard(plan),
@@ -998,9 +1396,15 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     );
   }
 
-  Widget _totalLine(ThemeData theme, int filled, double total) {
+  Widget _totalLine(ThemeData theme, BuildPlan plan, int filled, double total) {
     final scheme = theme.colorScheme;
     final progress = kBuildSlots.isEmpty ? 0.0 : filled / kBuildSlots.length;
+    final priceStyle = theme.textTheme.displaySmall?.copyWith(
+      fontWeight: FontWeight.w800,
+      color: scheme.primary,
+      height: 1.1,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(4, 2, 4, 14),
       child: Row(
@@ -1023,12 +1427,7 @@ class _BuildPlanPageState extends State<BuildPlanPage>
                 child: Text(
                   '¥${_fmt(total)}',
                   key: ValueKey(total),
-                  style: theme.textTheme.displaySmall?.copyWith(
-                    fontWeight: FontWeight.w800,
-                    color: scheme.primary,
-                    height: 1.1,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
+                  style: priceStyle,
                 ),
               ),
             ],
@@ -1108,30 +1507,32 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     Widget segment({
       required IconData icon,
       required String label,
-      required VoidCallback onTap,
+      required void Function(BuildContext ctx) onTap,
     }) {
       return Expanded(
-        child: InkWell(
-          onTap: onTap,
-          child: SizedBox(
-            height: 44,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(icon, size: 17, color: scheme.primary),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.labelLarge?.copyWith(
-                      fontWeight: FontWeight.w600,
-                      color: scheme.primary,
+        child: Builder(
+          builder: (segCtx) => InkWell(
+            onTap: () => onTap(segCtx),
+            child: SizedBox(
+              height: 44,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(icon, size: 17, color: scheme.primary),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelLarge?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: scheme.primary,
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -1155,19 +1556,19 @@ class _BuildPlanPageState extends State<BuildPlanPage>
               segment(
                 icon: Icons.radar,
                 label: '雷达图',
-                onTap: () => _openRadar(plan),
+                onTap: (ctx) => _openRadar(plan, originContext: ctx),
               ),
               sep(),
               segment(
                 icon: Icons.auto_awesome,
                 label: 'AI 分析',
-                onTap: () => _pickAiAnalysis(plan),
+                onTap: (_) => _pickAiAnalysis(plan),
               ),
               sep(),
               segment(
                 icon: Icons.ios_share,
                 label: '分享',
-                onTap: () => _sharePlan(plan),
+                onTap: (_) => _sharePlan(plan),
               ),
             ],
           ),
@@ -1177,7 +1578,7 @@ class _BuildPlanPageState extends State<BuildPlanPage>
   }
 
   /// 在方案详情内直接查看当前方案的六维雷达图
-  Future<void> _openRadar(BuildPlan plan) async {
+  Future<void> _openRadar(BuildPlan plan, {BuildContext? originContext}) async {
     if (plan.filledCount == 0) {
       _snack('先选几个配件');
       return;
@@ -1186,8 +1587,11 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     if (!mounted) return;
     await Navigator.push(
       context,
-      MaterialPageRoute(
-        builder: (_) => RadarChartPage(plan: plan, library: lib),
+      GlassPageRoute(
+        builder: (_) => RadarChartPage(
+          plan: plan,
+          library: lib,
+        ),
       ),
     );
   }
@@ -1202,43 +1606,23 @@ class _BuildPlanPageState extends State<BuildPlanPage>
       _snack('登录后可用 AI 分析');
       return;
     }
-    final mode = await showModalBottomSheet<String>(
+    final mode = await showGlassChoiceDialog<String>(
       context: context,
-      builder: (ctx) {
-        final theme = Theme.of(ctx);
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '选择分析方式',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                ListTile(
-                  shape: const StadiumBorder(),
-                  leading: Icon(Icons.auto_awesome, color: theme.colorScheme.primary),
-                  title: const Text('常规分析'),
-                  subtitle: const Text('亮点、方案侧重、瓶颈与搭配建议'),
-                  onTap: () => Navigator.pop(ctx, 'general'),
-                ),
-                ListTile(
-                  shape: const StadiumBorder(),
-                  leading: Icon(Icons.verified_user_outlined, color: theme.colorScheme.primary),
-                  title: const Text('可靠性分析'),
-                  subtitle: const Text('排查魔改 CPU、矿卡、供电与稳定性风险'),
-                  onTap: () => Navigator.pop(ctx, 'reliability'),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
+      title: '选择分析方式',
+      options: const [
+        GlassChoiceOption(
+          value: 'general',
+          icon: Icons.auto_awesome,
+          title: 'AI 分析',
+          subtitle: '亮点、方案侧重、瓶颈与搭配建议',
+        ),
+        GlassChoiceOption(
+          value: 'reliability',
+          icon: Icons.verified_user_outlined,
+          title: '可靠性分析',
+          subtitle: '排查魔改 CPU、矿卡、供电与稳定性风险',
+        ),
+      ],
     );
     if (mode == null || !mounted) return;
     final prompt = mode == 'reliability'
@@ -1246,7 +1630,7 @@ class _BuildPlanPageState extends State<BuildPlanPage>
         : buildPlanPrompt(plan);
     await Navigator.push(
       context,
-      MaterialPageRoute(
+      GlassPageRoute(
         builder: (_) => AiAnalysisPage(
           title: _planName(plan),
           prompt: prompt,
@@ -1265,6 +1649,187 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     final name = _planName(plan);
     await SharePlus.instance.share(
       ShareParams(text: configText(plan), subject: '$name 配置单'),
+    );
+  }
+
+  /// 手动编辑方案后的变动记录（与进入编辑前的初始配置对比，可随时折叠查看）
+  Widget _editDiffCard(ThemeData theme, BuildPlan plan) {
+    final snap = _editSnapshot;
+    if (snap == null) return const SizedBox.shrink();
+    final diff = computePlanDiff(before: snap, after: plan);
+    if (!diff.hasChanges) return const SizedBox.shrink();
+
+    final scheme = theme.colorScheme;
+    final colors = context.appColors;
+    final totalDelta = diff.totalDeltaYuan;
+    final totalColor = totalDelta < 0
+        ? colors.success
+        : totalDelta > 0
+            ? colors.warning
+            : scheme.onSurfaceVariant;
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: GlassExpandable(
+        initiallyExpanded: true,
+        leading: Icon(
+          Icons.compare_arrows_rounded,
+          size: 19,
+          color: scheme.primary,
+        ),
+        header: Row(
+          children: [
+            Text(
+              '改动记录',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              '共 ${diff.changes.length} 项',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+            const Spacer(),
+            Text(
+              formatSignedYuan(totalDelta),
+              style: theme.textTheme.labelMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: totalColor,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+        body: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (var i = 0; i < diff.changes.length; i++) ...[
+                if (i > 0) const SizedBox(height: 8),
+                _buildEditDiffRow(theme, scheme, colors, diff.changes[i]),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEditDiffRow(
+    ThemeData theme,
+    ColorScheme scheme,
+    AppColors colors,
+    PlanSlotChange c,
+  ) {
+    final delta = c.priceDeltaYuan;
+    final deltaText = delta < 0
+        ? '-¥${-delta}'
+        : delta > 0
+            ? '+¥$delta'
+            : '差价 ¥0';
+    final deltaColor = delta < 0
+        ? colors.success
+        : delta > 0
+            ? colors.warning
+            : scheme.onSurfaceVariant;
+    final mutedStyle = theme.textTheme.bodySmall?.copyWith(
+      color: scheme.onSurfaceVariant,
+      decoration: TextDecoration.lineThrough,
+      decorationColor: scheme.onSurfaceVariant.withValues(alpha: 0.65),
+    );
+    final newStyle = theme.textTheme.bodySmall?.copyWith(
+      fontWeight: FontWeight.w600,
+      color: scheme.onSurface,
+    );
+
+    final Widget detail;
+    switch (c.kind) {
+      case PlanChangeKind.replaced:
+        detail = Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(text: c.beforeModel ?? '', style: mutedStyle),
+              TextSpan(
+                text: '  →  ',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.primary,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              TextSpan(text: c.afterModel ?? '', style: newStyle),
+            ],
+          ),
+        );
+      case PlanChangeKind.added:
+        detail = Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(
+                text: '新增  ',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.success,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              TextSpan(text: c.afterModel ?? '', style: newStyle),
+            ],
+          ),
+        );
+      case PlanChangeKind.removed:
+        detail = Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(
+                text: '移除  ',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.danger,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              TextSpan(text: c.beforeModel ?? '', style: mutedStyle),
+            ],
+          ),
+        );
+      case PlanChangeKind.priceChanged:
+        detail = Text(
+          '${c.afterModel ?? ''}  ¥${c.beforePriceYuan} → ¥${c.afterPriceYuan}',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: scheme.onSurfaceVariant,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              c.slotLabel,
+              style: theme.textTheme.labelMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: scheme.primary,
+              ),
+            ),
+            const Spacer(),
+            Text(
+              deltaText,
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+                color: deltaColor,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 2),
+        detail,
+      ],
     );
   }
 
@@ -1292,7 +1857,7 @@ class _BuildPlanPageState extends State<BuildPlanPage>
 
   /// 兼容性隐患只提醒不阻断保存
   Widget _compatCard(ThemeData theme, BuildPlan plan) {
-    final issues = checkCompatibility(plan, _library);
+    final issues = _compatIssues(plan);
     if (issues.isEmpty) return const SizedBox.shrink();
     final warning = context.appColors.warning;
     return Padding(
@@ -1337,10 +1902,11 @@ class _BuildPlanPageState extends State<BuildPlanPage>
             if (kBuildSlots[i].key == 'storage')
               _StorageSlot(
                 key: ValueKey('${plan.id}-storage'),
+                badgeHeroTag: 'bp_slot_${plan.id}_storage',
                 storages: plan.storages,
                 selecting: _selectingDelete,
                 selectedKeys: _selectedForDelete,
-                onPick: _pickStorage,
+                onPick: (ctx) => _pickStorage(originContext: ctx),
                 onStartSelect: (idx) => _startSelectDelete('storage:$idx'),
                 onToggleSelect: (idx) => _toggleSelectDelete('storage:$idx'),
                 onPriceChanged: _setStoragePrice,
@@ -1348,11 +1914,12 @@ class _BuildPlanPageState extends State<BuildPlanPage>
             else
               _SlotRow(
                 key: ValueKey('${plan.id}-${kBuildSlots[i].key}'),
+                badgeHeroTag: 'bp_slot_${plan.id}_${kBuildSlots[i].key}',
                 slot: kBuildSlots[i],
                 comp: plan[kBuildSlots[i].key],
                 selecting: _selectingDelete,
                 selected: _selectedForDelete.contains(kBuildSlots[i].key),
-                onPick: () => _pick(kBuildSlots[i]),
+                onPick: (ctx) => _pick(kBuildSlots[i], originContext: ctx),
                 onStartSelect: () => _startSelectDelete(kBuildSlots[i].key),
                 onToggleSelect: () => _toggleSelectDelete(kBuildSlots[i].key),
                 onPriceChanged: (price) => _setPrice(kBuildSlots[i], price),
@@ -1471,6 +2038,7 @@ class _PowerEditorState extends State<_PowerEditor> {
 class _SlotRow extends StatefulWidget {
   const _SlotRow({
     super.key,
+    this.badgeHeroTag,
     required this.slot,
     required this.comp,
     required this.selecting,
@@ -1481,11 +2049,12 @@ class _SlotRow extends StatefulWidget {
     required this.onPriceChanged,
   });
 
+  final Object? badgeHeroTag;
   final BuildSlot slot;
   final PlanComponent? comp;
   final bool selecting;
   final bool selected;
-  final VoidCallback onPick;
+  final ValueChanged<BuildContext> onPick;
   final VoidCallback onStartSelect;
   final VoidCallback onToggleSelect;
   final ValueChanged<double> onPriceChanged;
@@ -1548,7 +2117,7 @@ class _SlotRowState extends State<_SlotRow> {
     return InkWell(
       onTap: widget.selecting
           ? (comp == null ? null : widget.onToggleSelect)
-          : widget.onPick,
+          : () => widget.onPick(context),
       onLongPress: !widget.selecting && comp != null
           ? widget.onStartSelect
           : null,
@@ -1557,7 +2126,10 @@ class _SlotRowState extends State<_SlotRow> {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         child: Row(
           children: [
-            CategoryBadge(category: widget.slot.category),
+            ElementHero(
+              tag: widget.badgeHeroTag,
+              child: CategoryBadge(category: widget.slot.category),
+            ),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -1650,6 +2222,7 @@ class _SlotRowState extends State<_SlotRow> {
 class _StorageSlot extends StatelessWidget {
   const _StorageSlot({
     super.key,
+    this.badgeHeroTag,
     required this.storages,
     required this.selecting,
     required this.selectedKeys,
@@ -1659,10 +2232,11 @@ class _StorageSlot extends StatelessWidget {
     required this.onPriceChanged,
   });
 
+  final Object? badgeHeroTag;
   final List<PlanComponent> storages;
   final bool selecting;
   final Set<String> selectedKeys;
-  final VoidCallback onPick;
+  final ValueChanged<BuildContext> onPick;
   final ValueChanged<int> onStartSelect;
   final ValueChanged<int> onToggleSelect;
   final void Function(int index, double price) onPriceChanged;
@@ -1676,7 +2250,10 @@ class _StorageSlot extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           child: Row(
             children: [
-              const CategoryBadge(category: '硬盘'),
+              ElementHero(
+                tag: badgeHeroTag,
+                child: const CategoryBadge(category: '硬盘'),
+              ),
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
@@ -1689,7 +2266,7 @@ class _StorageSlot extends StatelessWidget {
               ),
               if (!selecting)
                 TextButton.icon(
-                  onPressed: onPick,
+                  onPressed: () => onPick(context),
                   icon: const Icon(Icons.add, size: 18),
                   label: const Text('添加硬盘'),
                 ),
@@ -1698,7 +2275,7 @@ class _StorageSlot extends StatelessWidget {
         ),
         if (storages.isEmpty)
           InkWell(
-            onTap: selecting ? null : onPick,
+            onTap: selecting ? null : () => onPick(context),
             child: Padding(
               padding: const EdgeInsets.fromLTRB(52, 0, 12, 12),
               child: Row(

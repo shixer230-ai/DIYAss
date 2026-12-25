@@ -122,11 +122,27 @@ class _AccountPageState extends State<AccountPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(title: const Text('账号')),
+      extendBodyBehindAppBar: true,
+      appBar: const GlassAppBar(
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.cloud_outlined, size: 20),
+            SizedBox(width: 8),
+            Text('账号'),
+          ],
+        ),
+      ),
       body: Form(
         key: _formKey,
         child: ListView(
-          padding: const EdgeInsets.all(16),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: EdgeInsets.fromLTRB(
+            16,
+            glassAppBarClearance(context) + 16,
+            16,
+            24 + MediaQuery.paddingOf(context).bottom,
+          ),
           children: [
             _modeSelector(theme),
             const SizedBox(height: 16),

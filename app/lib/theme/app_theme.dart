@@ -3,6 +3,11 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_bottom_navbar_plus/liquid_glass_bottom_navbar_plus.dart';
 
+import 'page_transitions.dart';
+
+export 'app_backdrop.dart';
+export 'page_transitions.dart';
+
 /// 预设主题色（用户可在「我的」页一键切换）
 const Color kDefaultSeed = Color(0xFFEC4899);
 
@@ -95,9 +100,262 @@ extension AppColorsX on BuildContext {
 /// 导航高 68 + 上边距 8 + 下边距 12 = 88（系统底部安全区另算）
 const double kNavOverlaySpace = 88;
 
-/// 底部导航悬浮时，内容底部需预留的总高度（含系统底部安全区）
+/// 底部导航悬浮时，内容底部需预留的总高度（含系统底部安全区，不随键盘弹出抖动）
 double bottomNavClearance(BuildContext context) =>
-    kNavOverlaySpace + MediaQuery.paddingOf(context).bottom;
+    kNavOverlaySpace + MediaQuery.viewPaddingOf(context).bottom;
+
+/// 顶部半透明模糊标题栏的总占位高度（含状态栏安全区），供 extendBodyBehindAppBar 页面顶部留白
+double glassAppBarClearance(BuildContext context) =>
+    MediaQuery.paddingOf(context).top + kToolbarHeight;
+
+/// 顶部液态玻璃分段条的净高度（条高 48 + 上 6 + 下 10 = 64）
+const double kGlassSegmentedHeight = 64;
+
+/// 页面头尾渐进模糊方向
+enum ProgressiveBlurDirection {
+  /// 顶部边缘：最上方模糊最强，向下平滑衰减到 0px
+  top,
+
+  /// 底部边缘：最下方模糊最强，向上平滑衰减到 0px
+  bottom,
+}
+
+/// 纯透明零接缝页面头尾渐进模糊层：
+/// 在 Impeller 下通过 progressive_blur.frag 从内边界 0px 平滑过渡到屏边 maxRadius，
+/// 不叠加任何发白/发灰蒙版，也不产生硬裁切线；转场运动期自动停用实时模糊以保证 120Hz 流畅
+class ProgressiveEdgeBlur extends StatefulWidget {
+  const ProgressiveEdgeBlur({
+    super.key,
+    required this.direction,
+    this.maxRadius = 10.0,
+  });
+
+  final ProgressiveBlurDirection direction;
+  final double maxRadius;
+
+  static const String shaderAsset = 'shaders/progressive_blur.frag';
+
+  @override
+  State<ProgressiveEdgeBlur> createState() => _ProgressiveEdgeBlurState();
+}
+
+class _ProgressiveEdgeBlurState extends State<ProgressiveEdgeBlur> {
+  static Future<ui.FragmentProgram>? _programFuture;
+  static bool? _shaderFilterSupported;
+
+  ui.FragmentShader? _shader;
+  bool _failed = false;
+  Rect? _globalRect;
+  bool _syncScheduled = false;
+
+  static bool get _supportsShaderFilter =>
+      _shaderFilterSupported ??= _probeShaderFilter();
+
+  static bool _probeShaderFilter() {
+    try {
+      return ui.ImageFilter.isShaderFilterSupported;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (_supportsShaderFilter) _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      _programFuture ??=
+          ui.FragmentProgram.fromAsset(ProgressiveEdgeBlur.shaderAsset);
+      final program = await _programFuture!;
+      if (!mounted) return;
+      setState(() => _shader = program.fragmentShader());
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _failed = true);
+    }
+  }
+
+  void _scheduleSyncRect() {
+    if (_syncScheduled) return;
+    _syncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncScheduled = false;
+      if (!mounted) return;
+      final ro = context.findRenderObject();
+      if (ro is! RenderBox || !ro.hasSize) return;
+      final origin = ro.localToGlobal(Offset.zero);
+      final rect = origin & ro.size;
+      if (rect.isFinite && rect != _globalRect) {
+        setState(() => _globalRect = rect);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _shader?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final throttled = GlassTransitionScope.isTransitioningOf(context);
+    // 订阅键盘高度变化，确保底部输入框随键盘抬升/收起时渐进模糊带坐标同步更新
+    MediaQuery.viewInsetsOf(context);
+    if (!_supportsShaderFilter || _failed) {
+      return const SizedBox.shrink();
+    }
+    _scheduleSyncRect();
+    final shader = _shader;
+    if (shader == null) return const SizedBox.shrink();
+
+    final screen = MediaQuery.sizeOf(context);
+    final sx = screen.width > 0 ? screen.width : 1.0;
+    final sy = screen.height > 0 ? screen.height : 1.0;
+    final rect = _globalRect;
+    final double bandTop;
+    final double bandBottom;
+    if (rect != null && rect.height > 0) {
+      bandTop = (rect.top / sy).clamp(0.0, 1.0);
+      bandBottom = (rect.bottom / sy).clamp(0.0, 1.0);
+    } else if (widget.direction == ProgressiveBlurDirection.top) {
+      bandTop = 0.0;
+      bandBottom = (112.0 / sy).clamp(0.0, 1.0);
+    } else {
+      bandTop = (1.0 - 112.0 / sy).clamp(0.0, 1.0);
+      bandBottom = 1.0;
+    }
+
+    // 0..1 为引擎填充的 uSize，从索引 2 开始按 GLSL 声明顺序写入
+    shader
+      ..setFloat(2, bandTop)
+      ..setFloat(3, bandBottom)
+      ..setFloat(
+        4,
+        widget.direction == ProgressiveBlurDirection.top ? 0.0 : 1.0,
+      )
+      ..setFloat(5, widget.maxRadius / sx);
+
+    return ClipRect(
+      child: BackdropFilter(
+        enabled: !throttled,
+        filter: ui.ImageFilter.shader(shader),
+        child: const SizedBox.expand(),
+      ),
+    );
+  }
+}
+
+/// 顶部透明悬浮壳：标题栏/分段栏自身全透明，仅在页面顶部边缘叠加零接缝渐进模糊，
+/// 让滚动内容自然柔焦消融进页面顶部而不割裂
+class GlassTopChrome extends StatelessWidget {
+  const GlassTopChrome({
+    super.key,
+    required this.child,
+    this.useSafeArea = true,
+    this.featherHeight = 32,
+    this.maxRadius = 22.0,
+  });
+
+  final Widget child;
+  final bool useSafeArea;
+  final double featherHeight;
+  final double maxRadius;
+
+  @override
+  Widget build(BuildContext context) {
+    final content = useSafeArea ? SafeArea(bottom: false, child: child) : child;
+
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        Positioned.fill(
+          child: IgnorePointer(
+            child: ProgressiveEdgeBlur(
+              direction: ProgressiveBlurDirection.top,
+              maxRadius: maxRadius,
+            ),
+          ),
+        ),
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            content,
+            if (featherHeight > 0)
+              IgnorePointer(child: SizedBox(height: featherHeight)),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// 底部全透明悬浮壳：输入栏与悬浮按钮区域保持全透明，不叠加背景模糊
+class GlassBottomChrome extends StatelessWidget {
+  const GlassBottomChrome({
+    super.key,
+    required this.child,
+    this.useSafeArea = true,
+    this.featherHeight = 0,
+    this.maxRadius = 0.0,
+  });
+
+  final Widget child;
+  final bool useSafeArea;
+  final double featherHeight;
+  final double maxRadius;
+
+  @override
+  Widget build(BuildContext context) =>
+      useSafeArea ? SafeArea(top: false, child: child) : child;
+}
+
+/// 全透明标题栏：配合 Scaffold(extendBodyBehindAppBar: true) 使用，
+/// 不画实体底色与分割线，由背景层零接缝渐进模糊自然承接滚动经过的内容
+class GlassAppBar extends StatelessWidget implements PreferredSizeWidget {
+  const GlassAppBar({
+    super.key,
+    this.title,
+    this.leading,
+    this.actions,
+    this.automaticallyImplyLeading = true,
+    this.centerTitle,
+  });
+
+  final Widget? title;
+  final Widget? leading;
+  final List<Widget>? actions;
+  final bool automaticallyImplyLeading;
+  final bool? centerTitle;
+
+  @override
+  Size get preferredSize => const Size.fromHeight(kToolbarHeight);
+
+  @override
+  Widget build(BuildContext context) {
+    return AppBar(
+      title: title,
+      leading: leading,
+      actions: actions,
+      automaticallyImplyLeading: automaticallyImplyLeading,
+      centerTitle: centerTitle,
+      backgroundColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      scrolledUnderElevation: 0,
+      flexibleSpace: const IgnorePointer(
+        child: ProgressiveEdgeBlur(
+          direction: ProgressiveBlurDirection.top,
+          maxRadius: 18.0,
+        ),
+      ),
+    );
+  }
+}
 
 /// 主操作按钮，带主题色微晕的液态玻璃胶囊
 ButtonStyle capsuleButtonStyle(ThemeData theme, {bool fullWidth = true}) {
@@ -182,50 +440,40 @@ class GlassSurface extends StatelessWidget {
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(radius),
-        child: Stack(
-          fit: StackFit.passthrough,
-          children: [
-            DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(radius),
-                border: Border.all(
-                  color: isDark
-                      ? Colors.white.withValues(alpha: 0.14)
-                      : Colors.white.withValues(alpha: 0.75),
-                  width: 0.75,
-                ),
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [
-                    scheme.surface.withValues(alpha: isDark ? 0.62 : 0.76),
-                    scheme.surface.withValues(alpha: isDark ? 0.44 : 0.54),
-                  ],
-                ),
-              ),
-              child: body,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(radius),
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                scheme.surface.withValues(alpha: isDark ? 0.62 : 0.76),
+                scheme.surface.withValues(alpha: isDark ? 0.44 : 0.54),
+              ],
             ),
-            Positioned(
-              left: 0,
-              right: 0,
-              top: 0,
-              height: 20,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [
-                        Colors.white.withValues(alpha: isDark ? 0.12 : 0.52),
-                        Colors.transparent,
-                      ],
-                    ),
-                  ),
-                ),
+          ),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(radius),
+              border: Border.all(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.14)
+                    : Colors.white.withValues(alpha: 0.75),
+                width: 0.75,
+              ),
+              // 终点必须用透明白而非 Colors.transparent（透明黑），否则渐变中段会插值出一条灰杠
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                stops: const [0.0, 0.38],
+                colors: [
+                  Colors.white.withValues(alpha: isDark ? 0.08 : 0.32),
+                  Colors.white.withValues(alpha: 0),
+                ],
               ),
             ),
-          ],
+            child: body,
+          ),
         ),
       ),
     );
@@ -248,19 +496,232 @@ class GlassField extends StatelessWidget {
       GlassSurface(radius: radius, child: child);
 }
 
+/// 液态玻璃选项弹窗的单个条目
+class GlassChoiceOption<T> {
+  const GlassChoiceOption({
+    required this.value,
+    required this.icon,
+    required this.title,
+    this.subtitle,
+  });
+
+  final T value;
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+}
+
+/// 全站统一的居中液态玻璃选择浮层，替代与玻璃风格割裂的底部不透明弹框
+Future<T?> showGlassChoiceDialog<T>({
+  required BuildContext context,
+  required String title,
+  required List<GlassChoiceOption<T>> options,
+}) {
+  final isDark = Theme.of(context).brightness == Brightness.dark;
+  return showGeneralDialog<T>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: title,
+    barrierColor: Colors.black.withValues(alpha: isDark ? 0.44 : 0.24),
+    transitionDuration: const Duration(milliseconds: 260),
+    pageBuilder: (ctx, _, _) => _GlassChoiceDialogBody<T>(
+      title: title,
+      options: options,
+    ),
+    transitionBuilder: (ctx, animation, _, child) {
+      final t = (animation.status == AnimationStatus.reverse
+              ? kGlassReverseCurve.flipped
+              : kGlassMotionCurve)
+          .transform(animation.value.clamp(0.0, 1.0));
+      final opacity = animation.value.clamp(0.0, 1.0);
+      final scale = 0.90 + 0.10 * t;
+      final dy = (1.0 - t) * 14.0;
+      return Opacity(
+        opacity: opacity,
+        child: Transform.translate(
+          offset: Offset(0, dy),
+          child: Transform.scale(scale: scale, child: child),
+        ),
+      );
+    },
+  );
+}
+
+class _GlassChoiceDialogBody<T> extends StatelessWidget {
+  const _GlassChoiceDialogBody({
+    required this.title,
+    required this.options,
+  });
+
+  final String title;
+  final List<GlassChoiceOption<T>> options;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+
+    return SafeArea(
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 348),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(kCardRadius),
+              child: BackdropFilter(
+                filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(kCardRadius),
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        scheme.surface.withValues(alpha: isDark ? 0.80 : 0.88),
+                        scheme.surface.withValues(alpha: isDark ? 0.68 : 0.78),
+                      ],
+                    ),
+                  ),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(kCardRadius),
+                      border: Border.all(
+                        color: isDark
+                            ? Colors.white.withValues(alpha: 0.16)
+                            : Colors.white.withValues(alpha: 0.82),
+                        width: 0.75,
+                      ),
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        stops: const [0.0, 0.36],
+                        colors: [
+                          Colors.white.withValues(alpha: isDark ? 0.08 : 0.34),
+                          Colors.white.withValues(alpha: 0),
+                        ],
+                      ),
+                    ),
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 14, 10, 10),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.titleMedium?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  onPressed: () => Navigator.pop(context),
+                                  tooltip: '关闭',
+                                  visualDensity: VisualDensity.compact,
+                                  icon: Icon(
+                                    Icons.close_rounded,
+                                    size: 20,
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const Divider(indent: 20, endIndent: 20),
+                          for (var i = 0; i < options.length; i++) ...[
+                            if (i > 0) const Divider(indent: 54, endIndent: 20),
+                            InkWell(
+                              onTap: () => Navigator.pop(context, options[i].value),
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(20, 15, 16, 15),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      options[i].icon,
+                                      size: 22,
+                                      color: scheme.primary,
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            options[i].title,
+                                            style: theme.textTheme.titleSmall
+                                                ?.copyWith(
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                          if (options[i].subtitle != null &&
+                                              options[i]
+                                                  .subtitle!
+                                                  .isNotEmpty) ...[
+                                            const SizedBox(height: 2),
+                                            Text(
+                                              options[i].subtitle!,
+                                              style: theme.textTheme.bodySmall
+                                                  ?.copyWith(
+                                                color: scheme.onSurfaceVariant,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Icon(
+                                      Icons.chevron_right_rounded,
+                                      size: 20,
+                                      color: scheme.onSurfaceVariant,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 6),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// 顶部浮层液态玻璃分段条（固定放在非滚动区，使用真实折射材质）
 class GlassSegmentedBar extends StatelessWidget {
   const GlassSegmentedBar({
     super.key,
     required this.labels,
+    this.subtitles,
     required this.selectedIndex,
     required this.onSelected,
+    this.height = 48,
     this.padding = const EdgeInsets.fromLTRB(12, 8, 12, 4),
   });
 
   final List<String> labels;
+  final List<String>? subtitles;
   final int selectedIndex;
   final ValueChanged<int> onSelected;
+  final double height;
   final EdgeInsetsGeometry padding;
 
   @override
@@ -268,15 +729,27 @@ class GlassSegmentedBar extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final baseLabel = theme.textTheme.labelLarge ?? const TextStyle();
+    final subLabel = (theme.textTheme.labelSmall ?? const TextStyle()).copyWith(
+      fontWeight: FontWeight.w500,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
     return Padding(
       padding: padding,
       child: GlassPressFeedback(
-        clipRadius: 24,
+        clipRadius: height / 2,
         child: LiquidGlassBottomBar(
-          items: [for (final l in labels) LiquidGlassBarItem(label: l)],
+          items: [
+            for (var i = 0; i < labels.length; i++)
+              LiquidGlassBarItem(
+                label: labels[i],
+                subtitle: (subtitles != null && i < subtitles!.length)
+                    ? subtitles![i]
+                    : null,
+              ),
+          ],
           selectedIndex: selectedIndex,
           onDestinationSelected: onSelected,
-          height: 48,
+          height: height,
           margin: EdgeInsets.zero,
           applyBottomInset: false,
           theme: LiquidGlassBarTheme(
@@ -284,6 +757,7 @@ class GlassSegmentedBar extends StatelessWidget {
             selectedIconColor: scheme.primary,
             labelStyle: baseLabel.copyWith(fontWeight: FontWeight.w500),
             selectedLabelStyle: baseLabel.copyWith(fontWeight: FontWeight.w600),
+            subtitleStyle: subLabel,
             pillColor: scheme.primary.withValues(alpha: 0.14),
             showLabels: true,
           ),
@@ -750,47 +1224,24 @@ const _cardRadius = BorderRadius.all(Radius.circular(kCardRadius));
 
 const _inputRadius = BorderRadius.all(Radius.circular(kPillRadius));
 
-/// 非对称淡入淡出转场
-/// 被重新露出的旧页用阈值曲线直接回到不透明，返回时玻璃导航不会闪现
-class FadePageTransitionsBuilder extends PageTransitionsBuilder {
-  const FadePageTransitionsBuilder();
-
-  @override
-  Widget buildTransitions<T>(
-    PageRoute<T>? route,
-    BuildContext? context,
-    Animation<double> animation,
-    Animation<double> secondaryAnimation,
-    Widget child,
-  ) {
-    final incoming = FadeTransition(
-      opacity: CurvedAnimation(parent: animation, curve: Curves.easeInOut),
-      child: child,
-    );
-
-    final outgoing = FadeTransition(
-      opacity: Tween<double>(begin: 1.0, end: 0.0).animate(
-        CurvedAnimation(
-          parent: secondaryAnimation,
-          curve: Curves.easeInOut,
-          reverseCurve: const Threshold(1.0),
-        ),
-      ),
-      child: incoming,
-    );
-
-    return outgoing;
-  }
-}
+/// 兼容旧名，统一指向液态玻璃景深转场
+typedef FadePageTransitionsBuilder = GlassPageTransitionsBuilder;
 
 ThemeData buildLightTheme({
   Color seed = kDefaultSeed,
+  bool monochrome = false,
   bool transparentBackground = true,
 }) {
-  final scheme = ColorScheme.fromSeed(seedColor: seed);
+  final scheme = monochrome
+      ? ColorScheme.fromSeed(
+          seedColor: const Color(0xFF18181B),
+          dynamicSchemeVariant: DynamicSchemeVariant.monochrome,
+        )
+      : ColorScheme.fromSeed(seedColor: seed);
   return _base(scheme, transparentBackground).copyWith(
-    scaffoldBackgroundColor:
-        transparentBackground ? Colors.transparent : const Color(0xFFFDF8FB),
+    scaffoldBackgroundColor: transparentBackground
+        ? Colors.transparent
+        : (monochrome ? const Color(0xFFF6F6F8) : const Color(0xFFFDF8FB)),
     colorScheme: scheme.copyWith(surface: Colors.white),
     extensions: const [AppColors.light],
   );
@@ -798,13 +1249,20 @@ ThemeData buildLightTheme({
 
 ThemeData buildDarkTheme({
   Color seed = kDefaultSeed,
+  bool monochrome = false,
   bool transparentBackground = true,
 }) {
-  final scheme =
-      ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.dark);
+  final scheme = monochrome
+      ? ColorScheme.fromSeed(
+          seedColor: const Color(0xFF18181B),
+          brightness: Brightness.dark,
+          dynamicSchemeVariant: DynamicSchemeVariant.monochrome,
+        )
+      : ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.dark);
   return _base(scheme, transparentBackground).copyWith(
-    scaffoldBackgroundColor:
-        transparentBackground ? Colors.transparent : const Color(0xFF191216),
+    scaffoldBackgroundColor: transparentBackground
+        ? Colors.transparent
+        : (monochrome ? const Color(0xFF0E0E10) : const Color(0xFF191216)),
     extensions: const [AppColors.dark],
   );
 }
@@ -917,11 +1375,11 @@ ThemeData _base(ColorScheme scheme, bool transparentBackground) {
     ),
     pageTransitionsTheme: const PageTransitionsTheme(
       builders: {
-        TargetPlatform.android: FadePageTransitionsBuilder(),
-        TargetPlatform.iOS: FadePageTransitionsBuilder(),
-        TargetPlatform.macOS: FadePageTransitionsBuilder(),
-        TargetPlatform.windows: FadePageTransitionsBuilder(),
-        TargetPlatform.linux: FadePageTransitionsBuilder(),
+        TargetPlatform.android: GlassPageTransitionsBuilder(),
+        TargetPlatform.iOS: GlassPageTransitionsBuilder(),
+        TargetPlatform.macOS: GlassPageTransitionsBuilder(),
+        TargetPlatform.windows: GlassPageTransitionsBuilder(),
+        TargetPlatform.linux: GlassPageTransitionsBuilder(),
       },
     ),
   );

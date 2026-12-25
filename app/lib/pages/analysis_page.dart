@@ -39,6 +39,7 @@ class _AnalysisPageState extends State<AnalysisPage>
   bool _loading = true;
   bool _syncing = false; // 云同步防连点
   int _mode = 0; // 0=性价比排行，1=AI 分析，2=六维雷达图
+  int _prevMode = 0;
   Set<String> _pendingDeletes = {}; // 待补删云端的自定义项目 id
   Set<String> _planPendingDeletes = {}; // 待补删云端的方案 id（与整机方案页共用墓碑）
 
@@ -121,7 +122,7 @@ class _AnalysisPageState extends State<AnalysisPage>
   Future<void> _addCustom() async {
     final result = await Navigator.push<CustomItem>(
       context,
-      MaterialPageRoute(builder: (_) => const CustomItemFormPage()),
+      GlassPageRoute(builder: (_) => const CustomItemFormPage()),
     );
     if (result == null) return;
     await _customStore.add(result);
@@ -136,7 +137,7 @@ class _AnalysisPageState extends State<AnalysisPage>
     if (item == null) return;
     final result = await Navigator.push<CustomItem>(
       context,
-      MaterialPageRoute(builder: (_) => CustomItemFormPage(initial: item)),
+      GlassPageRoute(builder: (_) => CustomItemFormPage(initial: item)),
     );
     if (result == null) return;
     await _customStore.update(result);
@@ -268,7 +269,11 @@ class _AnalysisPageState extends State<AnalysisPage>
 
   /// 打开 AI 分析（需登录；分析用户选中的某个方案）
   /// API Key 在云函数里，这里不再解析 key，直接进分析页由云函数代调用
-  void _openAiAnalysis(BuildPlan plan, {required String mode}) {
+  void _openAiAnalysis(
+    BuildPlan plan, {
+    required String mode,
+    Object? titleHeroTag,
+  }) {
     if (!AuthService.instance.isLoggedIn) {
       _snack('AI 分析需要登录，请先在「我的」页注册/登录');
       return;
@@ -278,7 +283,7 @@ class _AnalysisPageState extends State<AnalysisPage>
         : buildPlanPrompt(plan);
     Navigator.push(
       context,
-      MaterialPageRoute(
+      GlassPageRoute(
         builder: (_) => AiAnalysisPage(
           title: plan.name.isEmpty ? '未命名方案' : plan.name,
           prompt: prompt,
@@ -298,63 +303,109 @@ class _AnalysisPageState extends State<AnalysisPage>
   Widget build(BuildContext context) {
     super.build(context);
     final theme = Theme.of(context);
+    final topClearance = MediaQuery.paddingOf(context).top + kGlassSegmentedHeight;
     return Scaffold(
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : SafeArea(
-              bottom: false,
-              // 液态玻璃分段必须放在非滚动区，放在 NestedScrollView 里会导致实时模糊闪烁
-              child: Column(
-                children: [
-                  GlassSegmentedBar(
-                    labels: const ['性价比排行', 'AI 分析', '六维雷达图'],
-                    selectedIndex: _mode,
-                    onSelected: (i) => setState(() => _mode = i),
+          : Stack(
+              fit: StackFit.expand,
+              children: [
+                SharedAxisSwitcher(
+                  index: _mode,
+                  previousIndex: _prevMode,
+                  child: _mode == 0
+                      ? KeyedSubtree(
+                          key: const ValueKey('analysis-mode-0'),
+                          child: _body(theme, topClearance),
+                        )
+                      : _mode == 1
+                          ? KeyedSubtree(
+                              key: const ValueKey('analysis-mode-1'),
+                              child: _aiView(theme, topClearance),
+                            )
+                          : KeyedSubtree(
+                              key: const ValueKey('analysis-mode-2'),
+                              child: _radarView(theme, topClearance),
+                            ),
+                ),
+                // 顶部半透明渐进模糊托盘：让滚动卡片柔焦潜入分段条后方，消除一刀切割裂感
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: GlassTopChrome(
+                    child: GlassSegmentedBar(
+                      labels: const ['性价比排行', 'AI 分析', '六维雷达图'],
+                      selectedIndex: _mode,
+                      onSelected: (i) {
+                        if (i == _mode) return;
+                        setState(() {
+                          _prevMode = _mode;
+                          _mode = i;
+                        });
+                      },
+                    ),
                   ),
-                  if (_mode == 0) ...[
-                    _selector(theme),
-                    Expanded(child: _body(theme)),
-                  ] else if (_mode == 1)
-                    Expanded(child: _aiView(theme))
-                  else
-                    Expanded(child: _radarView(theme)),
-                ],
-              ),
+                ),
+              ],
             ),
     );
   }
 
   /// AI 分析模式：列出所有方案，点一个弹出「AI 分析 / 可靠性分析」两种选择
-  Widget _aiView(ThemeData theme) => _planPicker(
+  Widget _aiView(ThemeData theme, double topClearance) => _planPicker(
         theme,
+        topClearance: topClearance,
         icon: Icons.auto_awesome,
         hint: '选一个方案，做常规分析或可靠性排查',
-        onTap: _openAiChoice,
+        heroPrefix: 'an_ai',
+        onTap: (plan, hk, _) => _openAiChoice(plan, titleHeroTag: '${hk}_name'),
       );
 
   /// 六维雷达图模式：列出所有方案，点一个进入雷达图
-  Widget _radarView(ThemeData theme) => _planPicker(
+  Widget _radarView(ThemeData theme, double topClearance) => _planPicker(
         theme,
+        topClearance: topClearance,
         icon: Icons.radar,
         hint: '选一个方案看它的六维轮廓',
-        onTap: _openRadar,
+        heroPrefix: 'an_radar',
+        onTap: (plan, hk, ctx) => _openRadar(
+          plan,
+          heroKey: hk,
+          originContext: ctx,
+        ),
       );
 
   /// 方案选择列表（AI 分析 / 六维雷达图共用）：一行一个方案，点按进入对应分析
   Widget _planPicker(
     ThemeData theme, {
+    required double topClearance,
     required IconData icon,
     required String hint,
-    required void Function(BuildPlan) onTap,
+    required String heroPrefix,
+    required void Function(BuildPlan, String heroKey, BuildContext ctx) onTap,
   }) {
-    if (_plans.isEmpty) return _empty(theme);
+    if (_plans.isEmpty) {
+      return ListView(
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        padding: EdgeInsets.fromLTRB(
+          12,
+          topClearance + 12,
+          12,
+          12 + bottomNavClearance(context),
+        ),
+        children: [_empty(theme)],
+      );
+    }
     return ListView(
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
       padding: EdgeInsets.fromLTRB(
         12,
-        12,
+        topClearance + 12,
         12,
         12 + bottomNavClearance(context),
       ),
@@ -372,7 +423,12 @@ class _AnalysisPageState extends State<AnalysisPage>
             children: [
               for (var i = 0; i < _plans.length; i++) ...[
                 if (i > 0) const Divider(indent: 56, endIndent: 16),
-                _planRow(theme, _plans[i], onTap),
+                _planRow(
+                  theme,
+                  _plans[i],
+                  '${heroPrefix}_${i}_${_plans[i].id}',
+                  onTap,
+                ),
               ],
             ],
           ),
@@ -384,86 +440,86 @@ class _AnalysisPageState extends State<AnalysisPage>
   Widget _planRow(
     ThemeData theme,
     BuildPlan plan,
-    void Function(BuildPlan) onTap,
+    String heroKey,
+    void Function(BuildPlan, String heroKey, BuildContext ctx) onTap,
   ) {
     final name = plan.name.isEmpty ? '未命名方案' : plan.name;
     final count = plan.components.length;
-    return ListTile(
-      onTap: () => onTap(plan),
-      leading: Icon(Icons.folder, color: theme.colorScheme.primary, size: 26),
-      title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Text('$count 个配件'),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            '¥${_fmt(plan.total)}',
-            style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w700,
-              color: theme.colorScheme.primary,
-              fontFeatures: const [FontFeature.tabularFigures()],
+    return Builder(
+      builder: (rowCtx) => ListTile(
+        onTap: () => onTap(plan, heroKey, rowCtx),
+        leading: Icon(Icons.folder, color: theme.colorScheme.primary, size: 26),
+        title: TextHero(
+          tag: '${heroKey}_name',
+          text: name,
+          style: theme.textTheme.bodyLarge,
+        ),
+        subtitle: Text('$count 个配件'),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '¥${_fmt(plan.total)}',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: theme.colorScheme.primary,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
             ),
-          ),
-          const SizedBox(width: 4),
-          Icon(Icons.chevron_right, color: theme.colorScheme.onSurfaceVariant),
-        ],
+            const SizedBox(width: 4),
+            Icon(
+              Icons.chevron_right,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ],
+        ),
       ),
     );
   }
 
-  /// 弹出「AI 分析 / 可靠性分析」二选一，再进入对应分析
-  void _openAiChoice(BuildPlan plan) {
-    final theme = Theme.of(context);
-    showModalBottomSheet<String>(
+  /// 弹出统一液态玻璃浮层选择「AI 分析 / 可靠性分析」，再进入对应分析
+  void _openAiChoice(BuildPlan plan, {Object? titleHeroTag}) {
+    final planTitle = plan.name.isEmpty ? '选择分析方式' : plan.name;
+    showGlassChoiceDialog<String>(
       context: context,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => SafeArea(
-        child: Container(
-          margin: const EdgeInsets.all(12),
-          padding: const EdgeInsets.only(bottom: 8),
-          decoration: BoxDecoration(
-            color: theme.colorScheme.surface,
-            borderRadius: BorderRadius.circular(kCardRadius),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.symmetric(vertical: 10),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.4),
-                  borderRadius: BorderRadius.circular(kPillRadius),
-                ),
-              ),
-              ListTile(
-                leading: Icon(Icons.auto_awesome, color: theme.colorScheme.primary),
-                title: const Text('AI 分析'),
-                subtitle: const Text('亮点、侧重、局限与超频稳定性'),
-                onTap: () => Navigator.pop(ctx, 'general'),
-              ),
-              ListTile(
-                leading: Icon(Icons.verified_user_outlined, color: theme.colorScheme.primary),
-                title: const Text('可靠性分析'),
-                subtitle: const Text('功耗稳定性、魔改 CPU / 矿卡等硬件风险'),
-                onTap: () => Navigator.pop(ctx, 'reliability'),
-              ),
-            ],
-          ),
+      title: planTitle,
+      options: const [
+        GlassChoiceOption(
+          value: 'general',
+          icon: Icons.auto_awesome,
+          title: 'AI 分析',
+          subtitle: '亮点、侧重、局限与超频稳定性',
         ),
-      ),
+        GlassChoiceOption(
+          value: 'reliability',
+          icon: Icons.verified_user_outlined,
+          title: '可靠性分析',
+          subtitle: '功耗稳定性、魔改 CPU 与矿卡等硬件风险',
+        ),
+      ],
     ).then((mode) {
-      if (mode != null && mounted) _openAiAnalysis(plan, mode: mode);
+      if (mode != null && mounted) {
+        _openAiAnalysis(plan, mode: mode, titleHeroTag: titleHeroTag);
+      }
     });
   }
 
   /// 打开六维雷达图（无需登录）
-  void _openRadar(BuildPlan plan) {
+  void _openRadar(
+    BuildPlan plan, {
+    String? heroKey,
+    BuildContext? originContext,
+  }) {
     Navigator.push(
       context,
-      MaterialPageRoute(
-        builder: (_) => RadarChartPage(plan: plan, library: _library),
+      GlassPageRoute(
+        originRect: rectFromContext(originContext),
+        originRadius: kInnerRadius,
+        builder: (_) => RadarChartPage(
+          plan: plan,
+          library: _library,
+          heroPrefix: heroKey,
+        ),
       ),
     );
   }
@@ -500,7 +556,10 @@ class _AnalysisPageState extends State<AnalysisPage>
                 IconButton(
                   icon: const Icon(Icons.auto_awesome),
                   tooltip: 'AI 分析',
-                  onPressed: () => setState(() => _mode = 1),
+                  onPressed: () => setState(() {
+                    _prevMode = _mode;
+                    _mode = 1;
+                  }),
                 ),
                 IconButton(
                   icon: const Icon(Icons.add),
@@ -527,8 +586,8 @@ class _AnalysisPageState extends State<AnalysisPage>
     );
   }
 
-  Widget _body(ThemeData theme) {
-    if (_isCustom) return _customBody(theme);
+  Widget _body(ThemeData theme, double topClearance) {
+    if (_isCustom) return _customBody(theme, topClearance);
 
     final results = rankPlans(_plans, _builtin, _library);
     final skipped = _plans.length - results.length;
@@ -544,11 +603,13 @@ class _AnalysisPageState extends State<AnalysisPage>
       ),
       padding: EdgeInsets.fromLTRB(
         12,
-        12,
+        topClearance + 4,
         12,
         12 + bottomNavClearance(context),
       ),
       children: [
+        _selector(theme),
+        const SizedBox(height: 8),
         if (showPriceWarn) _priceWarnBanner(theme),
         if (results.isEmpty)
           _empty(theme)
@@ -573,9 +634,25 @@ class _AnalysisPageState extends State<AnalysisPage>
     );
   }
 
-  Widget _customBody(ThemeData theme) {
+  Widget _customBody(ThemeData theme, double topClearance) {
     final custom = _custom!;
-    if (_plans.isEmpty) return _empty(theme);
+    if (_plans.isEmpty) {
+      return ListView(
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        padding: EdgeInsets.fromLTRB(
+          12,
+          topClearance + 4,
+          12,
+          12 + bottomNavClearance(context),
+        ),
+        children: [
+          _selector(theme),
+          _empty(theme),
+        ],
+      );
+    }
 
     // 性价比指数 = 分数 ÷ 整机总价 × 1000，越大越好；总价为 0 的排在最后
     double indexOf(BuildPlan p) {
@@ -595,11 +672,13 @@ class _AnalysisPageState extends State<AnalysisPage>
       ),
       padding: EdgeInsets.fromLTRB(
         12,
-        12,
+        topClearance + 4,
         12,
         12 + bottomNavClearance(context),
       ),
       children: [
+        _selector(theme),
+        const SizedBox(height: 8),
         Padding(
           padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
           child: Text(
@@ -697,95 +776,86 @@ class _AnalysisPageState extends State<AnalysisPage>
           widthFactor: clamped,
           child: ClipRRect(
             borderRadius: BorderRadius.circular(kPillRadius),
-            child: Stack(
-              children: [
-                Container(
-                  height: 46,
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.centerLeft,
-                      end: Alignment.centerRight,
-                      colors: [
-                        scheme.primary.withValues(
-                          alpha: isTop
-                              ? (isDark ? 0.32 : 0.24)
-                              : (isDark ? 0.22 : 0.16),
-                        ),
-                        scheme.primary.withValues(
-                          alpha: isTop
-                              ? (isDark ? 0.18 : 0.12)
-                              : (isDark ? 0.10 : 0.07),
-                        ),
-                      ],
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                  colors: [
+                    scheme.primary.withValues(
+                      alpha: isTop
+                          ? (isDark ? 0.32 : 0.24)
+                          : (isDark ? 0.22 : 0.16),
                     ),
-                    borderRadius: BorderRadius.circular(kPillRadius),
-                    border: Border.all(
-                      color: scheme.primary.withValues(
-                        alpha: isTop ? 0.42 : 0.24,
-                      ),
-                      width: 0.75,
+                    scheme.primary.withValues(
+                      alpha: isTop
+                          ? (isDark ? 0.18 : 0.12)
+                          : (isDark ? 0.10 : 0.07),
                     ),
+                  ],
+                ),
+                borderRadius: BorderRadius.circular(kPillRadius),
+              ),
+              child: Container(
+                height: 46,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(kPillRadius),
+                  border: Border.all(
+                    color: scheme.primary.withValues(
+                      alpha: isTop ? 0.42 : 0.24,
+                    ),
+                    width: 0.75,
                   ),
-                  child: Row(
-                    children: [
-                      SizedBox(
-                        width: 20,
-                        child: Text(
-                          '$rank',
-                          style: theme.textTheme.labelLarge?.copyWith(
-                            fontWeight: FontWeight.w800,
-                            color: isTop
-                                ? context.appColors.bonus
-                                : scheme.onSurfaceVariant,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: Text(
-                          v.planName,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: isTop ? FontWeight.w700 : FontWeight.w600,
-                            color: scheme.onSurface,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        value,
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          fontWeight: FontWeight.bold,
-                          color: scheme.primary,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
+                  // 终点用透明白避免渐变中段发灰
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    stops: const [0.0, 0.45],
+                    colors: [
+                      Colors.white.withValues(alpha: isDark ? 0.08 : 0.28),
+                      Colors.white.withValues(alpha: 0),
                     ],
                   ),
                 ),
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  top: 0,
-                  height: 14,
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [
-                            Colors.white.withValues(alpha: isDark ? 0.10 : 0.35),
-                            Colors.transparent,
-                          ],
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 20,
+                      child: Text(
+                        '$rank',
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          fontWeight: FontWeight.w800,
+                          color: isTop
+                              ? context.appColors.bonus
+                              : scheme.onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
                     ),
-                  ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        v.planName,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: isTop ? FontWeight.w700 : FontWeight.w600,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      value,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.bold,
+                        color: scheme.primary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
         ),
@@ -807,6 +877,7 @@ class _FlyIn extends StatefulWidget {
 
 class _FlyInState extends State<_FlyIn> with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+  late final CurvedAnimation _curved;
   late final Animation<Offset> _slide;
   late final Animation<double> _fade;
 
@@ -819,20 +890,21 @@ class _FlyInState extends State<_FlyIn> with SingleTickerProviderStateMixin {
     );
     // 每条柱子比上一条晚约 70ms 起飞，形成从下往上依次飞入
     final start = (widget.index * 0.07).clamp(0.0, 0.8).toDouble();
-    final curved = CurvedAnimation(
+    _curved = CurvedAnimation(
       parent: _controller,
       curve: Interval(start, 1.0, curve: Curves.easeOutCubic),
     );
     _slide = Tween<Offset>(
       begin: const Offset(0, 1.6),
       end: Offset.zero,
-    ).animate(curved);
-    _fade = Tween<double>(begin: 0.0, end: 1.0).animate(curved);
+    ).animate(_curved);
+    _fade = Tween<double>(begin: 0.0, end: 1.0).animate(_curved);
     _controller.forward();
   }
 
   @override
   void dispose() {
+    _curved.dispose();
     _controller.dispose();
     super.dispose();
   }

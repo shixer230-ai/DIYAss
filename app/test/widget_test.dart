@@ -11,8 +11,10 @@ void main() {
     await tester.pumpWidget(const DiyAssApp());
     await tester.pumpAndSettle();
 
-    // 默认停在「整机方案」，展示图片导入入口与首批预置方案
+    // 默认停在「整机方案」，重点展示 AI 装机主入口、次级工具行与我的方案区
+    expect(find.text('AI 装机'), findsOneWidget);
     expect(find.text('图片导入'), findsOneWidget);
+    expect(find.text('我的方案'), findsOneWidget);
     expect(find.text('高端 Intel 游戏主机'), findsOneWidget);
   });
 }

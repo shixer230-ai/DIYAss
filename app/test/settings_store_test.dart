@@ -45,6 +45,18 @@ void main() {
     expect((await store.loadSeed()).toARGB32(), const Color(0xFF3B82F6).toARGB32());
   });
 
+  test('系统主题色开关默认关，保存后可读回，且黑白单色主题在浅色黑/深色白正确切换', () async {
+    final store = SettingsStore();
+    expect(await store.loadUseSystemSeed(), false);
+    await store.saveUseSystemSeed(true);
+    expect(await store.loadUseSystemSeed(), true);
+
+    final lightMono = buildLightTheme(monochrome: true);
+    final darkMono = buildDarkTheme(monochrome: true);
+    expect(lightMono.colorScheme.primary.computeLuminance(), lessThan(0.05));
+    expect(darkMono.colorScheme.primary.computeLuminance(), greaterThan(0.90));
+  });
+
   test('背景模糊默认关，保存后可读回', () async {
     final store = SettingsStore();
     expect(await store.loadBackgroundBlur(), false);

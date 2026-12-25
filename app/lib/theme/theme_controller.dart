@@ -14,12 +14,14 @@ class ThemeController extends ChangeNotifier {
   final _store = SettingsStore();
   ThemeMode _mode = ThemeMode.system;
   Color _seed = kDefaultSeed;
+  bool _useSystemSeed = false;
   String? _backgroundPath;
   String? _avatarPath;
   bool _backgroundBlur = false;
   String _nickname = SettingsStore.defaultNickname;
 
   ThemeMode get mode => _mode;
+  bool get useSystemSeed => _useSystemSeed;
   Color get seed => _seed;
   String? get backgroundPath => _backgroundPath;
   bool get backgroundBlur => _backgroundBlur;
@@ -31,6 +33,7 @@ class ThemeController extends ChangeNotifier {
   Future<void> init() async {
     _mode = await _store.loadThemeMode();
     _seed = await _store.loadSeed();
+    _useSystemSeed = await _store.loadUseSystemSeed();
     _backgroundBlur = await _store.loadBackgroundBlur();
     _backgroundPath = await BackgroundImageStore.storedImagePath();
     _avatarPath = await AvatarImageStore.storedImagePath();
@@ -45,12 +48,22 @@ class ThemeController extends ChangeNotifier {
     await _store.saveThemeMode(mode);
   }
 
-  /// 切换主题色
+  /// 切换固定主题色
   Future<void> setSeed(Color seed) async {
-    if (_seed.toARGB32() == seed.toARGB32()) return;
+    if (!_useSystemSeed && _seed.toARGB32() == seed.toARGB32()) return;
+    _useSystemSeed = false;
     _seed = seed;
     notifyListeners();
+    await _store.saveUseSystemSeed(false);
     await _store.saveSeed(seed);
+  }
+
+  /// 切换为系统主题色（浅色纯黑强调、深色纯白强调的黑白单色方案）
+  Future<void> setUseSystemSeed() async {
+    if (_useSystemSeed) return;
+    _useSystemSeed = true;
+    notifyListeners();
+    await _store.saveUseSystemSeed(true);
   }
 
   /// 设置背景图（图片已由 BackgroundImageStore 存到本地，路径即持久化）

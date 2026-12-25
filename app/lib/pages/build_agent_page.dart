@@ -1,0 +1,3006 @@
+import 'dart:math' as math;
+import 'dart:ui' as ui show ImageFilter;
+import 'dart:ui' show lerpDouble;
+
+import 'package:flutter/material.dart';
+
+import '../agent/agent_chat_models.dart';
+import '../agent/agent_controller.dart';
+import '../agent/agent_models.dart';
+import '../agent/plan_diff.dart';
+import '../agent/plan_ranker.dart';
+import '../ai/build_agent.dart' show AgentUpgradeRequiredException;
+import '../analysis/radar_axis.dart';
+import '../cloud/auth_service.dart';
+import '../cloud/cloud_sync.dart';
+import '../data/hardware_library.dart';
+import '../models/build_plan.dart';
+import '../models/hardware_spec.dart';
+import '../storage/agent_chat_store.dart';
+import '../storage/build_plan_store.dart';
+import '../storage/hardware_store.dart';
+import '../storage/market_price_store.dart';
+import '../theme/app_theme.dart';
+import '../utils/category_icons.dart';
+import '../utils/copy_model.dart';
+import 'radar_chart_page.dart';
+
+/// AI 装机对话页：多轮对话式选配、本地与云端历史同步、液态玻璃方案对比
+class BuildAgentPage extends StatefulWidget {
+  const BuildAgentPage({
+    super.key,
+    this.gateway,
+    this.initialPrompt,
+  });
+
+  /// 测试注入模拟网关；默认走云端 aiChat
+  final AgentCloudGateway? gateway;
+
+  /// 从首页快捷入口进入时自动提交的初始需求
+  final String? initialPrompt;
+
+  @override
+  State<BuildAgentPage> createState() => _BuildAgentPageState();
+}
+
+class _BuildAgentPageState extends State<BuildAgentPage>
+    with TickerProviderStateMixin {
+  static const _quickPrompts = [
+    '预算 6000，2K 玩黑神话和 3A 单机',
+    '预算 4500，高帧率打 CS2 和无畏契约',
+    '预算 9000，4K 视频剪辑兼顾游戏',
+    '预算 2500，静音核显办公家用',
+    '预算 500，垃圾佬图拉丁神机',
+    '预算 12000，4K 游戏加本地 AI 绘图',
+  ];
+
+  static const _quickFollowUps = [
+    '更激进',
+    '换 N 卡',
+    '换 A 卡',
+    '降 500 预算',
+    '内存换 32G',
+    '不要水冷',
+    'CPU 不动',
+    '换回上一套',
+  ];
+
+  final _input = TextEditingController();
+  final _scroll = ScrollController();
+  final _chatStore = AgentChatStore();
+  final _latestUserKey = GlobalKey();
+  late final AnimationController _tweaksCtrl;
+  late final AnimationController _historyCtrl;
+  late final CurvedAnimation _historyMotion;
+
+  List<HardwareSpec> _library = [];
+  AgentController? _controller;
+  Future<void>? _initFuture;
+  String? _activeAuthUid;
+  late AgentSessionState _session =
+      AgentSessionState(sessionId: AgentController.newSessionId());
+
+  final List<AgentChatMessage> _messages = [];
+  List<AgentChatThread> _history = [];
+  Set<String> _pendingDeletes = {};
+  int _threadCreatedAt = DateTime.now().millisecondsSinceEpoch;
+  String _threadTitle = '';
+
+  bool _loadingLib = true;
+  bool _running = false;
+  bool _saving = false;
+  bool _syncingHistory = false;
+  bool _enableAiExplain = false;
+  bool _tweaksExpanded = false;
+  bool _historyOpen = false;
+  bool _initialSubmitted = false;
+
+  String _thinkingStage = '正在思考回复';
+  int _prevPlanIdx = 0;
+  String? _streamingMsgId;
+
+  // 本地按方案签名缓存雷达计算，避免滚动对话列表时重复运算
+  final Map<String, RadarSummary> _radarCache = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _activeAuthUid = AuthService.instance.uid;
+    AuthService.instance.addListener(_onAuthChanged);
+    _tweaksCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 280),
+      reverseDuration: const Duration(milliseconds: 180),
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.dismissed && mounted) {
+          setState(() {});
+        }
+      });
+    _historyCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 300),
+      reverseDuration: const Duration(milliseconds: 240),
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.dismissed && mounted) {
+          setState(() => _historyOpen = false);
+        }
+      });
+    _historyMotion = CurvedAnimation(
+      parent: _historyCtrl,
+      curve: kGlassMotionCurve,
+      reverseCurve: kGlassReverseCurve,
+    );
+    _initController();
+  }
+
+  @override
+  void dispose() {
+    AuthService.instance.removeListener(_onAuthChanged);
+    _historyMotion.dispose();
+    _historyCtrl.dispose();
+    _tweaksCtrl.dispose();
+    _input.dispose();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  Future<void> _onAuthChanged() async {
+    final nextUid = AuthService.instance.uid;
+    if (nextUid == _activeAuthUid) return;
+    _activeAuthUid = nextUid;
+    final localHistory = await _chatStore.loadAll();
+    final pendingDeletes = await _chatStore.loadPendingDeleteIds();
+    if (!mounted) return;
+    setState(() {
+      _history = localHistory;
+      _pendingDeletes = pendingDeletes;
+    });
+    if (widget.gateway == null && AuthService.instance.isLoggedIn) {
+      _syncHistoryFromCloud(silent: true);
+    }
+  }
+
+  void _setTweaksExpanded(bool open, {bool instant = false}) {
+    if (_tweaksExpanded == open && !instant) return;
+    setState(() => _tweaksExpanded = open);
+    if (instant) {
+      _tweaksCtrl.value = open ? 1.0 : 0.0;
+    } else if (open) {
+      _tweaksCtrl.forward();
+    } else {
+      _tweaksCtrl.reverse();
+    }
+  }
+
+  void _setHistoryOpen(bool open) {
+    if (open) {
+      FocusScope.of(context).unfocus();
+      _setTweaksExpanded(false, instant: true);
+      if (widget.gateway == null &&
+          AuthService.instance.isLoggedIn &&
+          !_syncingHistory) {
+        _syncHistoryFromCloud(silent: true);
+      }
+      setState(() => _historyOpen = true);
+      _historyCtrl.forward();
+    } else {
+      _historyCtrl.reverse();
+    }
+  }
+
+  Future<void> _initController() => _initFuture ??= _doInitController();
+
+  Future<void> _doInitController() async {
+    await MarketPriceStore.instance.init();
+    final lib = await loadHardwareLibrary();
+    final items = await HardwareStore().loadAll();
+    final localHistory = await _chatStore.loadAll();
+    final pendingDeletes = await _chatStore.loadPendingDeleteIds();
+    final userPrices = <String, double>{};
+    for (final it in items) {
+      if (it.price > 0) {
+        userPrices['${it.category}|${it.model}'] = it.price;
+      }
+    }
+    if (!mounted) return;
+    final ctrl = AgentController(
+      library: lib,
+      userPrices: userPrices,
+      initialQuotes: MarketPriceStore.instance.skuQuotes,
+      initialRamRates: MarketPriceStore.instance.ramRates,
+      gateway: widget.gateway,
+    );
+    setState(() {
+      _library = lib;
+      _controller = ctrl;
+      _history = localHistory;
+      _pendingDeletes = pendingDeletes;
+      _loadingLib = false;
+    });
+
+    // 后台静默同步近期行情与云端历史对话，不打断界面
+    if (MarketPriceStore.instance.isRamIndexStale &&
+        (widget.gateway != null || AuthService.instance.isLoggedIn)) {
+      _syncRamSilent();
+    }
+    if (widget.gateway == null && AuthService.instance.isLoggedIn) {
+      _syncHistoryFromCloud(silent: true);
+    }
+
+    if (!_initialSubmitted &&
+        widget.initialPrompt != null &&
+        widget.initialPrompt!.trim().isNotEmpty) {
+      _initialSubmitted = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _submit(widget.initialPrompt);
+      });
+    }
+  }
+
+  Future<void> _syncRamSilent() async {
+    final ctrl = _controller;
+    if (ctrl == null) return;
+    try {
+      await ctrl.syncRamMarket(forceRefresh: false);
+    } catch (_) {}
+  }
+
+  /// 拉取云端 AI 历史对话并与本地双向合并，同时补删离线墓碑
+  Future<void> _syncHistoryFromCloud({bool silent = false}) async {
+    if (_syncingHistory) return;
+    if (!AuthService.instance.isLoggedIn) {
+      if (!silent) _snack('登录后即可云端同步 AI 对话记录');
+      return;
+    }
+    setState(() => _syncingHistory = true);
+    try {
+      for (final delId in _pendingDeletes.toList()) {
+        try {
+          final ok = await CloudSync.deleteAgentChat(delId);
+          if (ok) _pendingDeletes.remove(delId);
+        } catch (_) {}
+      }
+      await _chatStore.savePendingDeleteIds(_pendingDeletes);
+
+      final cloud = await CloudSync.downloadAgentChats();
+      if (!mounted) return;
+      if (cloud == null) {
+        if (!silent) _snack('云端记录已保存在本机，云服务就绪后自动同步');
+        return;
+      }
+
+      final local = await _chatStore.loadAll();
+      final res = AgentChatStore.mergeWithCloud(
+        local: local,
+        cloud: cloud,
+        pendingDeletes: _pendingDeletes,
+      );
+      await _chatStore.saveAll(res.merged);
+      if (!mounted) return;
+      setState(() => _history = res.merged);
+
+      for (final up in res.toUpload) {
+        try {
+          await CloudSync.uploadAgentChat(up);
+        } catch (_) {}
+      }
+
+      if (!silent) _snack('已同步 ${res.merged.length} 条对话记录');
+    } catch (_) {
+      if (!silent && mounted) _snack('同步失败，稍后再试');
+    } finally {
+      if (mounted) setState(() => _syncingHistory = false);
+    }
+  }
+
+  Future<void> _persistCurrentThread() async {
+    if (_messages.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final title = _threadTitle.isNotEmpty
+        ? _threadTitle
+        : _deriveThreadTitle(_messages);
+    _threadTitle = title;
+    final thread = AgentChatThread(
+      id: _session.sessionId,
+      title: title,
+      createdAt: _threadCreatedAt,
+      updatedAt: now,
+      messages: List<AgentChatMessage>.from(_messages),
+      session: _session,
+    );
+    final updated = await _chatStore.upsert(thread);
+    if (mounted) setState(() => _history = updated);
+
+    // 云端上传放到后台静默执行，避免弱网阻塞本地自动滚动与下一轮输入
+    if (widget.gateway == null && AuthService.instance.isLoggedIn) {
+      _uploadThreadInBackground(thread);
+    }
+  }
+
+  Future<void> _uploadThreadInBackground(AgentChatThread thread) async {
+    try {
+      await CloudSync.uploadAgentChat(thread);
+    } catch (_) {}
+  }
+
+  String _deriveThreadTitle(List<AgentChatMessage> msgs) {
+    for (final m in msgs) {
+      if (m.isUser && m.text.trim().isNotEmpty) {
+        final t = m.text.trim().replaceAll('\n', ' ');
+        return t.length > 26 ? '${t.substring(0, 26)}…' : t;
+      }
+    }
+    return 'AI 装机对话';
+  }
+
+  void _startNewChat() {
+    if (_running) return;
+    _tweaksCtrl.value = 0;
+    setState(() {
+      _session = AgentSessionState(sessionId: AgentController.newSessionId());
+      _messages.clear();
+      _threadCreatedAt = DateTime.now().millisecondsSinceEpoch;
+      _threadTitle = '';
+      _tweaksExpanded = false;
+      _prevPlanIdx = 0;
+      _streamingMsgId = null;
+    });
+  }
+
+  void _openHistoryThread(AgentChatThread thread) {
+    if (_running) return;
+    _tweaksCtrl.value = 0;
+    setState(() {
+      _session = thread.session;
+      _messages
+        ..clear()
+        ..addAll(thread.messages);
+      _threadCreatedAt = thread.createdAt;
+      _threadTitle = thread.title;
+      _tweaksExpanded = false;
+      _prevPlanIdx = 0;
+      _streamingMsgId = null;
+    });
+    _scrollToBottom();
+  }
+
+  Future<void> _deleteHistoryThread(AgentChatThread thread) async {
+    final updated = await _chatStore.remove(thread.id);
+    _pendingDeletes.add(thread.id);
+    await _chatStore.savePendingDeleteIds(_pendingDeletes);
+    if (!mounted) return;
+    if (_session.sessionId == thread.id) _tweaksCtrl.value = 0;
+    setState(() {
+      _history = updated;
+      if (_session.sessionId == thread.id) {
+        _session = AgentSessionState(sessionId: AgentController.newSessionId());
+        _messages.clear();
+        _threadCreatedAt = DateTime.now().millisecondsSinceEpoch;
+        _threadTitle = '';
+        _tweaksExpanded = false;
+        _streamingMsgId = null;
+      }
+    });
+    if (widget.gateway == null && AuthService.instance.isLoggedIn) {
+      try {
+        final ok = await CloudSync.deleteAgentChat(thread.id);
+        if (ok) {
+          _pendingDeletes.remove(thread.id);
+          await _chatStore.savePendingDeleteIds(_pendingDeletes);
+        }
+      } catch (_) {}
+    }
+  }
+
+  void _openHistorySheet() => _setHistoryOpen(true);
+
+  int get _latestPlanMsgIndex {
+    for (var i = _messages.length - 1; i >= 0; i--) {
+      if (!_messages[i].isUser && _messages[i].hasPlans) return i;
+    }
+    return -1;
+  }
+
+  AgentChatMessage? get _latestPlanMessage {
+    final idx = _latestPlanMsgIndex;
+    return idx >= 0 ? _messages[idx] : null;
+  }
+
+  Future<void> _submit([String? preset]) async {
+    final text = (preset ?? _input.text).trim();
+    if (text.isEmpty || _running) return;
+
+    FocusScope.of(context).unfocus();
+    _input.clear();
+
+    if (_loadingLib || _controller == null) {
+      await _initController();
+      if (!mounted || _controller == null) return;
+    }
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (_messages.isEmpty) {
+      _threadCreatedAt = now;
+      _threadTitle = '';
+    }
+    final userMsg = AgentChatMessage(
+      id: 'u_$now',
+      role: 'user',
+      text: text,
+      createdAt: now,
+    );
+
+    _setTweaksExpanded(false);
+    setState(() {
+      _messages.add(userMsg);
+      _running = true;
+      _thinkingStage = '正在思考回复';
+      _streamingMsgId = null;
+    });
+    _scrollToBottom();
+
+    try {
+      final res = await _controller!.handleMessage(
+        text: text,
+        session: _session,
+        turnId: userMsg.id,
+        enableAiExplain: _enableAiExplain,
+        enableCloudQuotes:
+            widget.gateway != null || AuthService.instance.isLoggedIn,
+        onTrace: (step) {
+          if (!mounted) return;
+          setState(() => _thinkingStage = _stageCopyFor(step.kind));
+        },
+      );
+      if (!mounted) return;
+
+      final snapshots = [
+        for (final p in res.plans) AgentPlanSnapshot.fromRanked(p),
+      ];
+      final replyText = snapshots.isNotEmpty
+          ? (res.explanation?.why.isNotEmpty == true
+              ? res.explanation!.why
+              : '已按你的要求整理好 ${snapshots.length} 套配置方案')
+          : (res.chatReply ??
+              res.clarification ??
+              res.shortfallHint ??
+              '想配电脑的话告诉我预算和用途就行，也可以直接问我硬件问题');
+      final tradeNote = snapshots.isNotEmpty ? (res.explanation?.trade ?? '') : '';
+      final stepLines = [
+        for (final t in res.traces) '${t.title}  ${t.detail}',
+      ];
+
+      final assistantMsg = AgentChatMessage(
+        id: 'a_${DateTime.now().microsecondsSinceEpoch}',
+        role: 'assistant',
+        text: replyText,
+        tradeNote: tradeNote,
+        plans: snapshots,
+        selectedPlanIdx: 0,
+        steps: stepLines,
+        createdAt: DateTime.now().millisecondsSinceEpoch,
+      );
+
+      setState(() {
+        _session = res.session;
+        _messages.add(assistantMsg);
+        _prevPlanIdx = 0;
+        _streamingMsgId = assistantMsg.id;
+        _running = false;
+      });
+      await _persistCurrentThread();
+      if (!mounted) return;
+      if (snapshots.isNotEmpty) {
+        _scrollToLatestTurn();
+      } else {
+        _scrollToBottom();
+      }
+    } catch (e) {
+      if (!mounted) return;
+      final errMsg = AgentChatMessage(
+        id: 'e_${DateTime.now().microsecondsSinceEpoch}',
+        role: 'assistant',
+        text: _friendlyError(e),
+        createdAt: DateTime.now().millisecondsSinceEpoch,
+      );
+      setState(() {
+        _running = false;
+        _messages.add(errMsg);
+        _streamingMsgId = errMsg.id;
+      });
+      await _persistCurrentThread();
+      if (!mounted) return;
+      _scrollToBottom();
+    }
+  }
+
+  String _stageCopyFor(TraceStepKind kind) {
+    switch (kind) {
+      case TraceStepKind.parse:
+        return '正在理解你的装机需求';
+      case TraceStepKind.catalog:
+        return '正在检索本地硬件库';
+      case TraceStepKind.optimize:
+        return '正在校验兼容与六维均衡';
+      case TraceStepKind.quotes:
+        return '正在核对近期参考价';
+      case TraceStepKind.explain:
+        return '正在整理搭配理由';
+      case TraceStepKind.done:
+        return '正在生成推荐配置';
+    }
+  }
+
+  String _friendlyError(Object e) {
+    if (e is AgentUpgradeRequiredException) {
+      return '云端服务升级中，快捷模板和常见微调仍可直接使用';
+    }
+    final s = e.toString().replaceFirst('Exception: ', '');
+    if (s.contains('登录')) {
+      return '自由对话和复杂需求需先在「我的」页登录，未登录时也可以直接说预算和用途（如 6000 元 2K 玩 3A）来配单';
+    }
+    if (s.contains('次数已用完') ||
+        s.contains('额度已用完') ||
+        s.contains('额度上限') ||
+        s.contains('已达上限')) {
+      return s;
+    }
+    if (s.contains('SocketException') ||
+        s.contains('Connection') ||
+        s.contains('网络') ||
+        s.contains('timeout') ||
+        s.contains('超时')) {
+      return '网络连接不稳定，请稍后重试';
+    }
+    if (s.contains('401') ||
+        s.contains('402') ||
+        s.contains('Key') ||
+        s.contains('余额') ||
+        s.contains('FUNCTION')) {
+      return 'AI 暂时不可用，请稍后再试';
+    }
+    return s.length > 56 ? '回复暂时遇到点小问题，换句话再试试吧' : s;
+  }
+
+  void _selectPlanForMessage(int msgIdx, int planIdx) {
+    if (msgIdx < 0 || msgIdx >= _messages.length) return;
+    final msg = _messages[msgIdx];
+    if (planIdx == msg.selectedPlanIdx) return;
+    setState(() {
+      if (msgIdx == _latestPlanMsgIndex) {
+        _prevPlanIdx = msg.selectedPlanIdx;
+        if (planIdx >= 0 && planIdx < msg.plans.length) {
+          _session = _session.withMemory(currentPlan: msg.plans[planIdx].plan);
+        }
+      }
+      _messages[msgIdx] = msg.copyWith(selectedPlanIdx: planIdx);
+    });
+    _persistCurrentThread();
+  }
+
+  Future<void> _adoptPlan(AgentPlanSnapshot snap) async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      final store = BuildPlanStore();
+      final plans = await store.loadAll();
+      if (plans.length >= CloudSync.kMaxCloudPlans) {
+        if (!mounted) return;
+        _snack('方案数量已达上限（${CloudSync.kMaxCloudPlans} 个）');
+        return;
+      }
+
+      final taken = {for (final p in plans) p.name.trim().toLowerCase()};
+      final base =
+          snap.plan.name.trim().isEmpty ? 'AI 智能配置' : snap.plan.name.trim();
+      var name = base;
+      var suffix = 2;
+      while (taken.contains(name.toLowerCase())) {
+        name = '$base $suffix';
+        suffix++;
+      }
+
+      final saved = BuildPlan(
+        name: name,
+        components: Map.of(snap.plan.components),
+        storages: List.of(snap.plan.storages),
+        customPower: snap.plan.customPower,
+      );
+      plans.add(saved);
+      await store.saveAll(plans);
+      await store.saveCurrentId(saved.id);
+      if (AuthService.instance.isLoggedIn) {
+        try {
+          await CloudSync.uploadPlan(saved);
+        } catch (_) {}
+      }
+      if (!mounted) return;
+      Navigator.pop(context, saved);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  void _openRadar(
+    AgentPlanSnapshot snap, {
+    required String heroPrefix,
+    BuildContext? originContext,
+  }) {
+    Navigator.push(
+      context,
+      GlassPageRoute(
+        originRect: rectFromContext(originContext),
+        originRadius: kCardRadius,
+        builder: (_) => RadarChartPage(
+          plan: snap.plan,
+          library: _library,
+          heroPrefix: heroPrefix,
+        ),
+      ),
+    );
+  }
+
+  RadarSummary _radarFor(BuildPlan plan) {
+    if (_radarCache.length > 128) _radarCache.clear();
+    final key =
+        '${plan.id}_${plan.total.round()}_${plan.components.length}_${_library.length}';
+    return _radarCache.putIfAbsent(
+      key,
+      () => computeRadarSummary(plan, _library),
+    );
+  }
+
+  void _scrollToLatestTurn() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final ctx = _latestUserKey.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.16,
+          duration: const Duration(milliseconds: 260),
+          curve: kGlassMotionCurve,
+        );
+      } else {
+        _scrollToBottom();
+      }
+    });
+  }
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_scroll.hasClients) return;
+      _scroll.animateTo(
+        _scroll.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 260),
+        curve: kGlassMotionCurve,
+      );
+    });
+  }
+
+  /// 吐词增长行高时仅在用户本来位于底部附近才轻柔跟滚，不打断手动上滑浏览
+  void _followStreamBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_scroll.hasClients) return;
+      final pos = _scroll.position;
+      if (pos.maxScrollExtent - pos.pixels < 140) {
+        _scroll.animateTo(
+          pos.maxScrollExtent,
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  String _fmt(double p) =>
+      p == p.roundToDouble() ? p.toStringAsFixed(0) : p.toStringAsFixed(2);
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final latestIdx = _latestPlanMsgIndex;
+    final latestMsg = _latestPlanMessage;
+    final topPlans = latestMsg?.plans ?? const <AgentPlanSnapshot>[];
+    final screenW = MediaQuery.sizeOf(context).width;
+    final drawerW = math.min(screenW * 0.80, 316.0);
+
+    final hasMultiPlans = topPlans.length > 1 && !_running;
+    final topPad = MediaQuery.paddingOf(context).top;
+    final bottomPad = MediaQuery.paddingOf(context).bottom;
+    final topChromeClearance =
+        topPad + kToolbarHeight + (hasMultiPlans ? 66.0 : 0.0);
+    final bottomChromeClearance = bottomPad + 64.0;
+
+    final mainScaffold = Scaffold(
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          RepaintBoundary(
+            child: _messages.isEmpty && !_running
+                ? _welcomeView(
+                    theme,
+                    topClearance: topChromeClearance,
+                    bottomClearance: bottomChromeClearance,
+                  )
+                : ListView.builder(
+                    controller: _scroll,
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.onDrag,
+                    physics: const BouncingScrollPhysics(
+                      parent: AlwaysScrollableScrollPhysics(),
+                    ),
+                    padding: EdgeInsets.fromLTRB(
+                      16,
+                      topChromeClearance + 10,
+                      16,
+                      bottomChromeClearance + 18,
+                    ),
+                    itemCount: _messages.length + (_running ? 1 : 0),
+                    itemBuilder: (context, index) {
+                      if (_running && index == _messages.length) {
+                        return _AgentThinkingView(
+                          stageText: _thinkingStage,
+                        );
+                      }
+                      final msg = _messages[index];
+                      if (msg.isUser) {
+                        final isLatestUser = index == _messages.length - 1 ||
+                            (index == _messages.length - 2 &&
+                                !_messages.last.isUser);
+                        return KeyedSubtree(
+                          key: isLatestUser ? _latestUserKey : null,
+                          child: _userBubble(theme, msg),
+                        );
+                      }
+                      return _assistantTurn(
+                        theme,
+                        msg,
+                        msgIndex: index,
+                        isLatestPlan: index == latestIdx,
+                      );
+                    },
+                  ),
+          ),
+          // 顶部半透明渐进模糊标题栏（含多方案分段条），内容顺滑滚过其后方不割裂
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: GlassTopChrome(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    height: kToolbarHeight,
+                    child: AppBar(
+                      primary: false,
+                      backgroundColor: Colors.transparent,
+                      surfaceTintColor: Colors.transparent,
+                      elevation: 0,
+                      scrolledUnderElevation: 0,
+                      title: ElementHero(
+                        tag: 'hero_ai_agent_brand',
+                        alignment: Alignment.centerLeft,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.auto_awesome,
+                              size: 20,
+                              color: theme.colorScheme.primary,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              'AI 装机',
+                              style: theme.appBarTheme.titleTextStyle,
+                            ),
+                          ],
+                        ),
+                      ),
+                      actions: [
+                        IconButton(
+                          onPressed: _running ? null : _openHistorySheet,
+                          tooltip: '历史对话',
+                          icon: const Icon(Icons.history_rounded),
+                        ),
+                        if (_messages.isNotEmpty && !_running)
+                          IconButton(
+                            onPressed: _startNewChat,
+                            tooltip: '新对话',
+                            icon: const Icon(Icons.add_comment_outlined),
+                          ),
+                        PopupMenuButton<String>(
+                          tooltip: '更多',
+                          onSelected: (v) {
+                            if (v == 'toggle_explain') {
+                              setState(
+                                () => _enableAiExplain = !_enableAiExplain,
+                              );
+                              _snack(
+                                _enableAiExplain ? '已开启 AI 深度解说' : '已切回精简解说',
+                              );
+                            } else if (v == 'sync_history') {
+                              _syncHistoryFromCloud(silent: false);
+                            }
+                          },
+                          itemBuilder: (_) => [
+                            CheckedPopupMenuItem<String>(
+                              value: 'toggle_explain',
+                              checked: _enableAiExplain,
+                              child: const Text('开启 AI 深度解说'),
+                            ),
+                            if (AuthService.instance.isLoggedIn)
+                              PopupMenuItem<String>(
+                                value: 'sync_history',
+                                enabled: !_syncingHistory,
+                                child: Text(_syncingHistory ? '同步中…' : '同步云端对话'),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (hasMultiPlans)
+                    GlassSegmentedBar(
+                      labels: [for (final p in topPlans) p.label],
+                      subtitles: [for (final p in topPlans) '¥${p.midTotalYuan}'],
+                      height: 54,
+                      selectedIndex: latestMsg!.selectedPlanIdx
+                          .clamp(0, topPlans.length - 1),
+                      onSelected: (i) => _selectPlanForMessage(latestIdx, i),
+                      padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          if (latestMsg != null &&
+              !_running &&
+              (_tweaksExpanded || !_tweaksCtrl.isDismissed)) ...[
+            if (_tweaksExpanded)
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onTap: () => _setTweaksExpanded(false),
+                ),
+              ),
+            Positioned(
+              left: 14,
+              bottom: bottomChromeClearance + 4,
+              child: _QuickTweaksPopover(
+                animation: _tweaksCtrl,
+                commands: _quickFollowUps,
+                onSelect: (cmd) {
+                  _setTweaksExpanded(false);
+                  _submit(cmd);
+                },
+              ),
+            ),
+          ],
+          // 底部半透明渐进模糊输入托盘，卡片与消息自然潜入输入框下方
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: GlassBottomChrome(
+              child: _composer(theme, hasPlan: latestMsg != null && !_running),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    final showDrawer = _historyOpen || !_historyCtrl.isDismissed;
+    if (!showDrawer) return mainScaffold;
+
+    return PopScope(
+      canPop: !_historyOpen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _historyOpen) _setHistoryOpen(false);
+      },
+      child: AnimatedBuilder(
+        animation: _historyCtrl,
+        child: mainScaffold,
+        builder: (context, content) {
+          final t = _historyMotion.value.clamp(0.0, 1.0);
+          final pushX = drawerW * t;
+          return GestureDetector(
+            onHorizontalDragUpdate: (d) {
+              if (drawerW <= 0) return;
+              _historyCtrl.value =
+                  (_historyCtrl.value + d.delta.dx / drawerW).clamp(0.0, 1.0);
+            },
+            onHorizontalDragEnd: (d) {
+              final vx = d.velocity.pixelsPerSecond.dx;
+              if (vx < -300 || (vx <= 300 && _historyCtrl.value < 0.45)) {
+                _setHistoryOpen(false);
+              } else {
+                _historyCtrl.forward();
+              }
+            },
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Transform.translate(
+                  offset: Offset(pushX, 0),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      content!,
+                      if (t > 0.001)
+                        GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => _setHistoryOpen(false),
+                          child: ColoredBox(
+                            color: Colors.black.withValues(
+                              alpha: (isDark ? 0.34 : 0.16) * t,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Positioned(
+                  left: -drawerW * (1.0 - t),
+                  top: 0,
+                  bottom: 0,
+                  width: drawerW,
+                  child: _AgentHistoryDrawer(
+                    threads: _history,
+                    activeThreadId:
+                        _messages.isEmpty ? null : _session.sessionId,
+                    hasActiveMessages: _messages.isNotEmpty,
+                    isLoggedIn: AuthService.instance.isLoggedIn,
+                    syncing: _syncingHistory,
+                    onClose: () => _setHistoryOpen(false),
+                    onNewChat: () {
+                      _setHistoryOpen(false);
+                      _startNewChat();
+                    },
+                    onSelect: (thread) {
+                      _setHistoryOpen(false);
+                      _openHistoryThread(thread);
+                    },
+                    onDelete: (thread) => _deleteHistoryThread(thread),
+                    onSync: () => _syncHistoryFromCloud(silent: false),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _welcomeView(
+    ThemeData theme, {
+    required double topClearance,
+    required double bottomClearance,
+  }) {
+    final scheme = theme.colorScheme;
+    return ListView(
+      physics: const BouncingScrollPhysics(
+        parent: AlwaysScrollableScrollPhysics(),
+      ),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        topClearance + 16,
+        16,
+        bottomClearance + 20,
+      ),
+      children: [
+        Text(
+          '说说你的预算和用途',
+          style: theme.textTheme.headlineSmall?.copyWith(
+            fontWeight: FontWeight.w800,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          '像聊天一样告诉我预算和需求，配好后还能随时继续微调',
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: scheme.onSurfaceVariant,
+            height: 1.5,
+          ),
+        ),
+        if (_history.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: _openHistorySheet,
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                minimumSize: const Size(0, 36),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                splashFactory: NoSplash.splashFactory,
+              ),
+              icon: const Icon(Icons.history_rounded, size: 17),
+              label: Text('查看历史对话（${_history.length}）'),
+            ),
+          ),
+        ],
+        const SizedBox(height: 20),
+        Text(
+          '试试这样问',
+          style: theme.textTheme.labelMedium?.copyWith(
+            color: scheme.onSurfaceVariant,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Card(
+          margin: EdgeInsets.zero,
+          child: Column(
+            children: [
+              for (var i = 0; i < _quickPrompts.length; i++) ...[
+                if (i > 0) const Divider(indent: 16, endIndent: 16),
+                GlassPressFeedback(
+                  clipRadius: kCardRadius,
+                  child: InkWell(
+                    splashFactory: NoSplash.splashFactory,
+                    highlightColor: Colors.transparent,
+                    onTap: () => _submit(_quickPrompts[i]),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 13,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _quickPrompts[i],
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Icon(
+                            Icons.north_east_rounded,
+                            size: 16,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 右对齐轻量用户气泡：柔和主题晕色，无沉重阴影
+  Widget _userBubble(ThemeData theme, AgentChatMessage msg) {
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final maxW = MediaQuery.sizeOf(context).width * 0.78;
+    return Padding(
+      padding: const EdgeInsets.only(top: 6, bottom: 14),
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxW),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: Color.alphaBlend(
+                scheme.primary.withValues(alpha: isDark ? 0.24 : 0.13),
+                scheme.surface.withValues(alpha: isDark ? 0.56 : 0.76),
+              ),
+              borderRadius: const BorderRadius.only(
+                topLeft: Radius.circular(kInnerRadius),
+                topRight: Radius.circular(kInnerRadius),
+                bottomLeft: Radius.circular(kInnerRadius),
+                bottomRight: Radius.circular(kInnerRadius / 3),
+              ),
+              border: Border.all(
+                color: scheme.primary.withValues(alpha: isDark ? 0.30 : 0.20),
+                width: 0.75,
+              ),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Text(
+                msg.text,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: scheme.onSurface,
+                  height: 1.45,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  AgentPlanSnapshot? _previousPlanBefore(int msgIndex) {
+    for (var i = msgIndex - 1; i >= 0; i--) {
+      if (!_messages[i].isUser && _messages[i].hasPlans) {
+        return _messages[i].activePlan;
+      }
+    }
+    return null;
+  }
+
+  /// 左对齐 AI 对话回复：正文直接排版在背景上，方案收进单张干净面板
+  Widget _assistantTurn(
+    ThemeData theme,
+    AgentChatMessage msg, {
+    required int msgIndex,
+    required bool isLatestPlan,
+  }) {
+    final scheme = theme.colorScheme;
+    final active = msg.activePlan;
+    final previousSnap =
+        active == null ? null : _previousPlanBefore(msgIndex);
+    final planIdx = msg.plans.isEmpty
+        ? 0
+        : msg.selectedPlanIdx.clamp(0, msg.plans.length - 1);
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.auto_awesome, size: 15, color: scheme.primary),
+              const SizedBox(width: 6),
+              Text(
+                'AI 装机',
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          _StreamingReply(
+            key: ValueKey('reply-${msg.id}'),
+            text: msg.text,
+            textStyle: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
+            tradeNote: msg.tradeNote,
+            tradeStyle: theme.textTheme.bodySmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+              height: 1.45,
+            ),
+            animate: _streamingMsgId == msg.id,
+            compact: active != null,
+            onProgress: active == null ? _followStreamBottom : null,
+            onCompleted: () {
+              if (_streamingMsgId == msg.id) _streamingMsgId = null;
+            },
+          ),
+          if (active != null) ...[
+            const SizedBox(height: 12),
+            if (isLatestPlan)
+              _CardReveal(
+                key: ValueKey('reveal-${msg.id}'),
+                animate: _streamingMsgId == msg.id,
+                child: SharedAxisSwitcher(
+                  index: planIdx,
+                  previousIndex: _prevPlanIdx,
+                  expand: false,
+                  child: KeyedSubtree(
+                    key: ValueKey('msg-$msgIndex-plan-$planIdx-${active.plan.id}'),
+                    child: _activePlanCard(
+                      theme,
+                      active,
+                      previousSnap: previousSnap,
+                      heroPrefix: 'agent_m${msgIndex}_p$planIdx',
+                    ),
+                  ),
+                ),
+              )
+            else
+              _historyTurnPlanCard(
+                theme,
+                msg,
+                active,
+                previousSnap: previousSnap,
+                msgIndex: msgIndex,
+                heroPrefix: 'agent_m${msgIndex}_p$planIdx',
+              ),
+          ],
+          if (isLatestPlan && msg.steps.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            _collapsedTrace(theme, msg.steps),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// 当前轮方案单卡片：头信息 + 改动记录 + 六维验证 + 配件清单 + 底部操作整合在一层面板内，拒绝卡片套卡片
+  Widget _activePlanCard(
+    ThemeData theme,
+    AgentPlanSnapshot snap, {
+    AgentPlanSnapshot? previousSnap,
+    required String heroPrefix,
+  }) {
+    final scheme = theme.colorScheme;
+    final colors = context.appColors;
+    final radar = _radarFor(snap.plan);
+    final diff = previousSnap == null
+        ? null
+        : computePlanDiff(
+            before: previousSnap.plan,
+            after: snap.plan,
+            beforeTotalYuan: previousSnap.midTotalYuan,
+            afterTotalYuan: snap.midTotalYuan,
+            beforeRadar: _radarFor(previousSnap.plan),
+            afterRadar: radar,
+          );
+    final gradeText = _gradeLabel(snap.grade);
+    final gradeColor = _gradeColor(snap.grade, scheme, colors);
+    final parts = _orderedParts(snap.plan);
+
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    Expanded(
+                      child: TextHero(
+                        tag: '${heroPrefix}_name',
+                        text: snap.plan.name,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      gradeText,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: gradeColor,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    Text(
+                      '¥${snap.midTotalYuan}',
+                      style: theme.textTheme.headlineMedium?.copyWith(
+                        fontWeight: FontWeight.w800,
+                        color: scheme.primary,
+                        height: 1.05,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    if (snap.highTotalYuan > snap.midTotalYuan) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        '上沿约 ¥${snap.highTotalYuan}',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                if (snap.focusHeadline.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    snap.focusHeadline,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: radar.capAxes.any((a) => a.beatsRef)
+                          ? colors.danger
+                          : scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+                for (final w in snap.warnings)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      w,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: w.contains('低于') || w.contains('核实')
+                            ? colors.warning
+                            : scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (diff != null) ...[
+            const Divider(indent: 16, endIndent: 16),
+            _diffSection(theme, scheme, colors, diff),
+          ],
+          const Divider(indent: 16, endIndent: 16),
+          Builder(
+            builder: (radarCtx) => InkWell(
+              onTap: () => _openRadar(
+                snap,
+                heroPrefix: heroPrefix,
+                originContext: radarCtx,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.radar, size: 17, color: scheme.primary),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '六维场景验证',
+                            style: theme.textTheme.labelLarge?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          '完整雷达图',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.primary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Icon(
+                          Icons.chevron_right,
+                          size: 16,
+                          color: scheme.primary,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    for (var i = 0; i < radar.capAxes.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 7),
+                      _axisRow(theme, scheme, colors, radar.capAxes[i]),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const Divider(indent: 16, endIndent: 16),
+          for (var i = 0; i < parts.length; i++) ...[
+            if (i > 0) const Divider(indent: 52, endIndent: 16),
+            _partRow(theme, scheme, parts[i].$1, parts[i].$2),
+          ],
+          const Divider(indent: 16, endIndent: 16),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+            child: GlassPressFeedback(
+              clipRadius: kPillRadius,
+              child: FilledButton.icon(
+                onPressed: _saving ? null : () => _adoptPlan(snap),
+                icon: const Icon(Icons.check_rounded, size: 19),
+                label: Text(_saving ? '保存中…' : '采纳方案'),
+                style: capsuleButtonStyle(theme),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 较上一轮方案的清晰变动记录（单层排版，不套内框）
+  Widget _diffSection(
+    ThemeData theme,
+    ColorScheme scheme,
+    AppColors colors,
+    PlanDiff diff,
+  ) {
+    final totalDelta = diff.totalDeltaYuan;
+    final totalColor = totalDelta < 0
+        ? colors.success
+        : totalDelta > 0
+            ? colors.warning
+            : scheme.onSurfaceVariant;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.compare_arrows_rounded, size: 17, color: scheme.primary),
+              const SizedBox(width: 6),
+              Text(
+                '改动记录',
+                style: theme.textTheme.labelLarge?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              if (diff.changes.isNotEmpty) ...[
+                const SizedBox(width: 6),
+                Text(
+                  '共 ${diff.changes.length} 项',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+              const Spacer(),
+              Text(
+                formatSignedYuan(totalDelta),
+                style: theme.textTheme.labelMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: totalColor,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (!diff.hasChanges)
+            Text(
+              '与上一套配置一致，配件与价格未变动',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            )
+          else ...[
+            for (var i = 0; i < diff.changes.length; i++) ...[
+              if (i > 0) const SizedBox(height: 8),
+              _diffChangeRow(theme, scheme, colors, diff.changes[i]),
+            ],
+            if (diff.axisDeltas.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 12,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    '能力变化',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  for (final a in diff.axisDeltas)
+                    Text(
+                      '${a.label} ${a.deltaPct > 0 ? '+' : ''}${a.deltaPct}%',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: a.deltaPct > 0 ? colors.success : colors.warning,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _diffChangeRow(
+    ThemeData theme,
+    ColorScheme scheme,
+    AppColors colors,
+    PlanSlotChange c,
+  ) {
+    final delta = c.priceDeltaYuan;
+    final deltaText = delta < 0
+        ? '-¥${-delta}'
+        : delta > 0
+            ? '+¥$delta'
+            : '差价 ¥0';
+    final deltaColor = delta < 0
+        ? colors.success
+        : delta > 0
+            ? colors.warning
+            : scheme.onSurfaceVariant;
+
+    final mutedStyle = theme.textTheme.bodySmall?.copyWith(
+      color: scheme.onSurfaceVariant,
+      decoration: TextDecoration.lineThrough,
+      decorationColor: scheme.onSurfaceVariant.withValues(alpha: 0.65),
+    );
+    final newStyle = theme.textTheme.bodySmall?.copyWith(
+      fontWeight: FontWeight.w600,
+      color: scheme.onSurface,
+    );
+
+    final Widget detail;
+    switch (c.kind) {
+      case PlanChangeKind.replaced:
+        detail = Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(text: c.beforeModel ?? '', style: mutedStyle),
+              TextSpan(
+                text: '  →  ',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.primary,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              TextSpan(text: c.afterModel ?? '', style: newStyle),
+            ],
+          ),
+        );
+      case PlanChangeKind.added:
+        detail = Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(
+                text: '新增  ',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.success,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              TextSpan(text: c.afterModel ?? '', style: newStyle),
+            ],
+          ),
+        );
+      case PlanChangeKind.removed:
+        detail = Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(
+                text: '移除  ',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.danger,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              TextSpan(text: c.beforeModel ?? '', style: mutedStyle),
+            ],
+          ),
+        );
+      case PlanChangeKind.priceChanged:
+        detail = Text(
+          '${c.afterModel ?? ''}  ¥${c.beforePriceYuan} → ¥${c.afterPriceYuan}',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: scheme.onSurfaceVariant,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              c.slotLabel,
+              style: theme.textTheme.labelMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: scheme.primary,
+              ),
+            ),
+            const Spacer(),
+            Text(
+              deltaText,
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+                color: deltaColor,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 2),
+        detail,
+      ],
+    );
+  }
+
+  /// 对话历史里的较早轮次：收紧为紧凑摘要卡片，避免多轮对话过长堆砌
+  Widget _historyTurnPlanCard(
+    ThemeData theme,
+    AgentChatMessage msg,
+    AgentPlanSnapshot snap, {
+    AgentPlanSnapshot? previousSnap,
+    required int msgIndex,
+    required String heroPrefix,
+  }) {
+    final scheme = theme.colorScheme;
+    final colors = context.appColors;
+    final parts = _orderedParts(snap.plan);
+    final diff = previousSnap == null
+        ? null
+        : computePlanDiff(
+            before: previousSnap.plan,
+            after: snap.plan,
+            beforeTotalYuan: previousSnap.midTotalYuan,
+            afterTotalYuan: snap.midTotalYuan,
+          );
+    final cpu = snap.plan['cpu']?.model ?? '';
+    final gpu = snap.plan['gpu']?.model ?? '核显';
+    final summaryLine = cpu.isNotEmpty ? '$cpu  $gpu' : '${parts.length} 件配置';
+
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      TextHero(
+                        tag: '${heroPrefix}_name',
+                        text: snap.plan.name,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        summaryLine,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                      if (diff != null) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          diff.compactSummary,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: diff.totalDeltaYuan < 0
+                                ? colors.success
+                                : diff.hasChanges
+                                    ? scheme.primary
+                                    : scheme.onSurfaceVariant,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '¥${snap.midTotalYuan}',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w800,
+                    color: scheme.primary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (msg.plans.length > 1)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+              child: Row(
+                children: [
+                  for (var i = 0; i < msg.plans.length; i++)
+                    TextButton(
+                      onPressed: () => _selectPlanForMessage(msgIndex, i),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        minimumSize: const Size(0, 32),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        foregroundColor: i == msg.selectedPlanIdx
+                            ? scheme.primary
+                            : scheme.onSurfaceVariant,
+                      ),
+                      child: Text(
+                        '${msg.plans[i].label} ¥${msg.plans[i].midTotalYuan}',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontWeight: i == msg.selectedPlanIdx
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: i == msg.selectedPlanIdx
+                              ? scheme.primary
+                              : scheme.onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          const Divider(indent: 14, endIndent: 14),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            child: Row(
+              children: [
+                Builder(
+                  builder: (btnCtx) => TextButton.icon(
+                    onPressed: () => _openRadar(
+                      snap,
+                      heroPrefix: heroPrefix,
+                      originContext: btnCtx,
+                    ),
+                    icon: const Icon(Icons.radar, size: 16),
+                    label: const Text(
+                      '雷达图',
+                      maxLines: 1,
+                      softWrap: false,
+                    ),
+                  ),
+                ),
+                const Spacer(),
+                TextButton(
+                  onPressed: _saving ? null : () => _adoptPlan(snap),
+                  child: const Text('采纳此套'),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 极简无框折叠验证记录，不含任何 Token 或底层引擎信息
+  Widget _collapsedTrace(ThemeData theme, List<String> steps) {
+    final scheme = theme.colorScheme;
+    return GlassExpandable(
+      framed: false,
+      header: Text(
+        '寻优与验证记录',
+        style: theme.textTheme.labelMedium?.copyWith(
+          color: scheme.onSurfaceVariant,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      body: Padding(
+        padding: const EdgeInsets.fromLTRB(2, 8, 2, 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (var i = 0; i < steps.length; i++) ...[
+              if (i > 0) const SizedBox(height: 6),
+              Text(
+                steps[i],
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _axisRow(
+    ThemeData theme,
+    ColorScheme scheme,
+    AppColors colors,
+    RadarAxis axis,
+  ) {
+    final pct = axis.available ? (axis.score * 100).round() : null;
+    final delta = axis.deltaVsRef;
+    final barColor = axis.beatsRef
+        ? colors.danger
+        : axis.over
+            ? colors.bonus
+            : scheme.primary;
+    final progress = axis.available ? axis.score.clamp(0.0, 1.0) : 0.0;
+
+    return Row(
+      children: [
+        SizedBox(
+          width: 64,
+          child: Text(
+            axis.label,
+            style: theme.textTheme.bodySmall?.copyWith(
+              fontWeight: axis.beatsRef ? FontWeight.w700 : FontWeight.w500,
+              color: axis.beatsRef ? colors.danger : scheme.onSurface,
+            ),
+          ),
+        ),
+        Expanded(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(kPillRadius),
+            child: SizedBox(
+              height: 5,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ColoredBox(
+                    color: scheme.outlineVariant.withValues(alpha: 0.24),
+                  ),
+                  FractionallySizedBox(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: progress,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: barColor,
+                        borderRadius: BorderRadius.circular(kPillRadius),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        SizedBox(
+          width: 38,
+          child: Text(
+            pct == null ? '待测' : '$pct%',
+            textAlign: TextAlign.right,
+            style: theme.textTheme.labelMedium?.copyWith(
+              fontWeight: FontWeight.w700,
+              color: axis.beatsRef ? colors.danger : scheme.onSurface,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+        SizedBox(
+          width: 48,
+          child: Text(
+            delta == null
+                ? ''
+                : delta > 0
+                    ? '+$delta%'
+                    : '$delta%',
+            textAlign: TextAlign.right,
+            style: theme.textTheme.labelSmall?.copyWith(
+              fontWeight: axis.beatsRef ? FontWeight.w700 : FontWeight.w500,
+              color: axis.beatsRef ? colors.danger : scheme.onSurfaceVariant,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  List<(String, PlanComponent)> _orderedParts(BuildPlan plan) {
+    final rows = <(String, PlanComponent)>[];
+    const order = [
+      ('cpu', 'CPU'),
+      ('cooler', '散热'),
+      ('gpu', '显卡'),
+      ('motherboard', '主板'),
+      ('ram', '内存'),
+      ('psu', '电源'),
+      ('case', '机箱'),
+    ];
+    for (final (k, label) in order) {
+      final c = plan[k];
+      if (c != null) rows.add((label, c));
+    }
+    for (final s in plan.storages) {
+      rows.add(('硬盘', s));
+    }
+    return rows;
+  }
+
+  Widget _partRow(
+    ThemeData theme,
+    ColorScheme scheme,
+    String label,
+    PlanComponent comp,
+  ) {
+    final title =
+        comp.brand.isEmpty ? comp.model : '${comp.brand} ${comp.model}';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      child: Row(
+        children: [
+          CategoryBadge(category: comp.category),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  title,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            '¥${_fmt(comp.price)}',
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+              color: comp.isRefPrice ? scheme.onSurfaceVariant : scheme.primary,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+          const SizedBox(width: 2),
+          CopyModelButton(model: comp.model, brand: comp.brand),
+        ],
+      ),
+    );
+  }
+
+  String _gradeLabel(FeasibilityGrade grade) => switch (grade) {
+        FeasibilityGrade.a => '预算稳妥',
+        FeasibilityGrade.b => '合预算 留意波动',
+        FeasibilityGrade.c => '参考估价 待核实',
+        FeasibilityGrade.d => '超出预算',
+        FeasibilityGrade.f => '存在兼容冲突',
+      };
+
+  Color _gradeColor(
+    FeasibilityGrade grade,
+    ColorScheme scheme,
+    AppColors colors,
+  ) =>
+      switch (grade) {
+        FeasibilityGrade.a => colors.success,
+        FeasibilityGrade.b => colors.warning,
+        FeasibilityGrade.c => scheme.onSurfaceVariant,
+        FeasibilityGrade.d || FeasibilityGrade.f => colors.danger,
+      };
+
+  Widget _composer(ThemeData theme, {required bool hasPlan}) {
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
+      child: GlassSurface(
+          radius: kPillRadius,
+          child: Row(
+            children: [
+              if (hasPlan)
+                Padding(
+                  padding: const EdgeInsets.only(left: 4),
+                  child: IconButton(
+                    onPressed: () => _setTweaksExpanded(!_tweaksExpanded),
+                    tooltip: _tweaksExpanded ? '收起快捷微调' : '快捷微调',
+                    padding: EdgeInsets.zero,
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 38,
+                      minHeight: 38,
+                    ),
+                    icon: AnimatedRotation(
+                      turns: _tweaksExpanded ? 0.25 : 0.0,
+                      duration: const Duration(milliseconds: 220),
+                      curve: kGlassMotionCurve,
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 180),
+                        child: Icon(
+                          _tweaksExpanded
+                              ? Icons.close_rounded
+                              : Icons.tune_rounded,
+                          key: ValueKey(_tweaksExpanded),
+                          size: 19,
+                          color: _tweaksExpanded
+                              ? scheme.primary
+                              : scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              else
+                const SizedBox(width: 16),
+              Expanded(
+                child: TextField(
+                  controller: _input,
+                  minLines: 1,
+                  maxLines: 3,
+                  textInputAction: TextInputAction.send,
+                  onTap: () {
+                    if (_tweaksExpanded) _setTweaksExpanded(false);
+                  },
+                  onSubmitted: (_) => _submit(),
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                    filled: false,
+                    contentPadding: EdgeInsets.symmetric(vertical: 9),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Padding(
+                padding: const EdgeInsets.only(right: 4),
+                child: IconButton(
+                  onPressed: _running ? null : () => _submit(),
+                  tooltip: '发送',
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(
+                    minWidth: 38,
+                    minHeight: 38,
+                  ),
+                  icon: Icon(
+                    Icons.arrow_upward_rounded,
+                    size: 20,
+                    color: _running
+                        ? scheme.onSurfaceVariant.withValues(alpha: 0.4)
+                        : scheme.primary,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 锚定在输入框左侧微调按钮上方的液态玻璃浮层：从左下原点轻弹展开，不挤压聊天列表
+class _QuickTweaksPopover extends StatefulWidget {
+  const _QuickTweaksPopover({
+    required this.animation,
+    required this.commands,
+    required this.onSelect,
+  });
+
+  final Animation<double> animation;
+  final List<String> commands;
+  final ValueChanged<String> onSelect;
+
+  @override
+  State<_QuickTweaksPopover> createState() => _QuickTweaksPopoverState();
+}
+
+class _QuickTweaksPopoverState extends State<_QuickTweaksPopover> {
+  late CurvedAnimation _motion;
+  late CurvedAnimation _fade;
+
+  @override
+  void initState() {
+    super.initState();
+    _bind();
+  }
+
+  void _bind() {
+    _motion = CurvedAnimation(
+      parent: widget.animation,
+      curve: kGlassMotionCurve,
+      reverseCurve: kGlassReverseCurve,
+    );
+    _fade = CurvedAnimation(
+      parent: widget.animation,
+      curve: const Interval(0.0, 0.55, curve: Curves.easeOut),
+      reverseCurve: const Interval(0.25, 1.0, curve: Curves.easeIn),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _QuickTweaksPopover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _motion.dispose();
+      _fade.dispose();
+      _bind();
+    }
+  }
+
+  @override
+  void dispose() {
+    _motion.dispose();
+    _fade.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final rowCount = (widget.commands.length + 1) ~/ 2;
+
+    return AnimatedBuilder(
+      animation: widget.animation,
+      builder: (context, _) {
+        final t = _motion.value.clamp(0.0, 1.0);
+        final scale = lerpDouble(0.86, 1.0, t)!;
+        final dy = lerpDouble(10.0, 0.0, t)!;
+        return Opacity(
+          opacity: _fade.value.clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset(0, dy),
+            child: Transform.scale(
+              alignment: Alignment.bottomLeft,
+              scale: scale,
+              child: SizedBox(
+                width: 236,
+                child: GlassSurface(
+                  radius: kCardRadius,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var r = 0; r < rowCount; r++) ...[
+                        if (r > 0)
+                          Divider(
+                            height: 0.5,
+                            thickness: 0.5,
+                            indent: 14,
+                            endIndent: 14,
+                            color: scheme.outlineVariant.withValues(alpha: 0.36),
+                          ),
+                        _animatedRow(
+                          theme,
+                          scheme,
+                          rowIndex: r,
+                          totalRows: rowCount,
+                          left: widget.commands[r * 2],
+                          right: r * 2 + 1 < widget.commands.length
+                              ? widget.commands[r * 2 + 1]
+                              : null,
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _animatedRow(
+    ThemeData theme,
+    ColorScheme scheme, {
+    required int rowIndex,
+    required int totalRows,
+    required String left,
+    String? right,
+  }) {
+    // 从靠近底部按钮的那一行依次向上漾开，呼应左下角展开方向
+    final orderFromBottom = (totalRows - 1 - rowIndex).clamp(0, 6);
+    final start = (0.08 + orderFromBottom * 0.06).clamp(0.0, 0.5);
+    final end = (start + 0.55).clamp(0.4, 1.0);
+    final rowT = Interval(start, end, curve: Curves.easeOutCubic)
+        .transform(widget.animation.value);
+
+    Widget cell(String cmd) => Expanded(
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              onTap: () => widget.onSelect(cmd),
+              child: SizedBox(
+                height: 42,
+                child: Center(
+                  child: Text(
+                    cmd,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+    return Opacity(
+      opacity: rowT.clamp(0.0, 1.0),
+      child: Transform.translate(
+        offset: Offset(0, lerpDouble(5.0, 0.0, rowT)!),
+        child: Row(
+          children: [
+            cell(left),
+            if (right != null) ...[
+              Container(
+                width: 0.5,
+                height: 16,
+                color: scheme.outlineVariant.withValues(alpha: 0.36),
+              ),
+              cell(right),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 高级 AI 思考加载态：六维脉冲光环 + 阶段文案淡变 + 液态玻璃流光骨架（无原生进度条）
+class _AgentThinkingView extends StatefulWidget {
+  const _AgentThinkingView({required this.stageText});
+
+  final String stageText;
+
+  @override
+  State<_AgentThinkingView> createState() => _AgentThinkingViewState();
+}
+
+class _AgentThinkingViewState extends State<_AgentThinkingView>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 2400),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              SizedBox(
+                width: 28,
+                height: 28,
+                child: AnimatedBuilder(
+                  animation: _ctrl,
+                  builder: (context, _) => CustomPaint(
+                    painter: _RadarAuraPainter(
+                      phase: _ctrl.value,
+                      primary: scheme.primary,
+                      tertiary: scheme.tertiary,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 260),
+                  switchInCurve: kGlassMotionCurve,
+                  child: Align(
+                    key: ValueKey(widget.stageText),
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      widget.stageText,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          AnimatedBuilder(
+            animation: _ctrl,
+            builder: (context, _) => _LiquidShimmerLines(
+              phase: _ctrl.value,
+              scheme: scheme,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 六维呼吸脉冲光环画笔：外圈轻转六边形 + 内圈波纹多边形 + 中心柔光
+class _RadarAuraPainter extends CustomPainter {
+  _RadarAuraPainter({
+    required this.phase,
+    required this.primary,
+    required this.tertiary,
+  });
+
+  final double phase;
+  final Color primary;
+  final Color tertiary;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final maxR = math.min(size.width, size.height) / 2;
+    final angleShift = phase * 2 * math.pi;
+    final breathe = 0.5 + 0.5 * math.sin(angleShift);
+
+    // 底层柔光晕
+    canvas.drawCircle(
+      center,
+      maxR * (0.78 + 0.16 * breathe),
+      Paint()
+        ..color = primary.withValues(alpha: 0.10 + 0.08 * breathe)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5),
+    );
+
+    // 外圈六边细线随相位缓转
+    final outerPath = Path();
+    for (var i = 0; i < 6; i++) {
+      final a = -math.pi / 2 + i * math.pi / 3 + angleShift * 0.25;
+      final r = maxR * 0.84;
+      final p = center + Offset(math.cos(a) * r, math.sin(a) * r);
+      i == 0 ? outerPath.moveTo(p.dx, p.dy) : outerPath.lineTo(p.dx, p.dy);
+    }
+    outerPath.close();
+    canvas.drawPath(
+      outerPath,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0
+        ..color = primary.withValues(alpha: 0.30),
+    );
+
+    // 内圈六维波纹轮廓：六个顶点按相位错峰呼吸，直观呼应六维验算
+    final innerPath = Path();
+    for (var i = 0; i < 6; i++) {
+      final a = -math.pi / 2 + i * math.pi / 3;
+      final wave = 0.48 + 0.28 * math.sin(angleShift * 2 - i * 0.85);
+      final r = maxR * wave;
+      final p = center + Offset(math.cos(a) * r, math.sin(a) * r);
+      i == 0 ? innerPath.moveTo(p.dx, p.dy) : innerPath.lineTo(p.dx, p.dy);
+    }
+    innerPath.close();
+    canvas.drawPath(
+      innerPath,
+      Paint()..color = Color.lerp(primary, tertiary, breathe)!.withValues(alpha: 0.28),
+    );
+    canvas.drawPath(
+      innerPath,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.4
+        ..strokeJoin = StrokeJoin.round
+        ..color = primary,
+    );
+
+    canvas.drawCircle(center, 2.2, Paint()..color = primary);
+  }
+
+  @override
+  bool shouldRepaint(covariant _RadarAuraPainter old) =>
+      old.phase != phase || old.primary != primary || old.tertiary != tertiary;
+}
+
+/// 三条柔和流光骨架线：替代原生滑动进度条，预告即将落位的配置正文
+class _LiquidShimmerLines extends StatelessWidget {
+  const _LiquidShimmerLines({
+    required this.phase,
+    required this.scheme,
+  });
+
+  final double phase;
+  final ColorScheme scheme;
+
+  @override
+  Widget build(BuildContext context) {
+    final sweep = -1.2 + phase * 3.4;
+    final base = scheme.onSurface.withValues(alpha: 0.055);
+    final highlight = scheme.primary.withValues(alpha: 0.16);
+
+    Widget bar(double widthFactor, double height) {
+      return FractionallySizedBox(
+        alignment: Alignment.centerLeft,
+        widthFactor: widthFactor,
+        child: Container(
+          height: height,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(kPillRadius),
+            gradient: LinearGradient(
+              begin: Alignment(sweep - 0.8, 0),
+              end: Alignment(sweep + 0.8, 0),
+              colors: [base, highlight, base],
+              stops: const [0.0, 0.5, 1.0],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(left: 38, right: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          bar(0.86, 9),
+          const SizedBox(height: 8),
+          bar(0.64, 9),
+          const SizedBox(height: 8),
+          bar(0.42, 9),
+        ],
+      ),
+    );
+  }
+}
+
+/// AI 历史对话左侧压入抽屉：实时响应云同步与删除，支持左滑关闭
+class _AgentHistoryDrawer extends StatelessWidget {
+  const _AgentHistoryDrawer({
+    required this.threads,
+    required this.activeThreadId,
+    required this.hasActiveMessages,
+    required this.isLoggedIn,
+    required this.syncing,
+    required this.onClose,
+    required this.onNewChat,
+    required this.onSelect,
+    required this.onDelete,
+    required this.onSync,
+  });
+
+  final List<AgentChatThread> threads;
+  final String? activeThreadId;
+  final bool hasActiveMessages;
+  final bool isLoggedIn;
+  final bool syncing;
+  final VoidCallback onClose;
+  final VoidCallback onNewChat;
+  final ValueChanged<AgentChatThread> onSelect;
+  final ValueChanged<AgentChatThread> onDelete;
+  final VoidCallback onSync;
+
+  String _formatTime(int ms) {
+    if (ms <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+    final diff = DateTime.now().difference(dt);
+    if (diff.inMinutes < 1) return '刚刚';
+    if (diff.inHours < 1) return '${diff.inMinutes} 分钟前';
+    if (diff.inDays < 1) return '${diff.inHours} 小时前';
+    if (diff.inDays == 1) return '昨天';
+    return '${dt.month}-${dt.day.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.36 : 0.10),
+            blurRadius: 24,
+            offset: const Offset(6, 0),
+          ),
+        ],
+      ),
+      child: ClipRect(
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: scheme.surface.withValues(alpha: isDark ? 0.84 : 0.90),
+              border: Border(
+                right: BorderSide(
+                  color: isDark
+                      ? Colors.white.withValues(alpha: 0.14)
+                      : Colors.white.withValues(alpha: 0.82),
+                  width: 0.75,
+                ),
+              ),
+            ),
+            child: Material(
+              type: MaterialType.transparency,
+              child: SafeArea(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(18, 12, 8, 8),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '历史对话',
+                                  style: theme.textTheme.titleMedium?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  isLoggedIn
+                                      ? (syncing ? '正在同步云端记录…' : '已开启云端同步')
+                                      : '保存在本机，登录后可云端同步',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (isLoggedIn)
+                            IconButton(
+                              onPressed: syncing ? null : onSync,
+                              tooltip: '同步云端记录',
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(
+                                Icons.cloud_sync_outlined,
+                                size: 20,
+                              ),
+                            ),
+                          IconButton(
+                            onPressed: onClose,
+                            tooltip: '收起历史',
+                            visualDensity: VisualDensity.compact,
+                            icon: Icon(
+                              Icons.chevron_left_rounded,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (hasActiveMessages)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(kInnerRadius),
+                          onTap: onNewChat,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 10,
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.add_comment_outlined,
+                                  size: 18,
+                                  color: scheme.primary,
+                                ),
+                                const SizedBox(width: 10),
+                                Text(
+                                  '开启新对话',
+                                  style: theme.textTheme.titleSmall?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                    color: scheme.primary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    const Divider(indent: 16, endIndent: 16),
+                    if (threads.isEmpty)
+                      Expanded(
+                        child: Center(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 24),
+                            child: Text(
+                              '还没有历史对话，先聊聊你的装机想法吧',
+                              textAlign: TextAlign.center,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ),
+                      )
+                    else
+                      Expanded(
+                        child: ListView.separated(
+                          physics: const BouncingScrollPhysics(
+                            parent: AlwaysScrollableScrollPhysics(),
+                          ),
+                          padding: const EdgeInsets.fromLTRB(8, 6, 8, 16),
+                          itemCount: threads.length,
+                          separatorBuilder: (_, _) =>
+                              const Divider(indent: 14, endIndent: 14),
+                          itemBuilder: (context, i) {
+                            final t = threads[i];
+                            final isCurrent = t.id == activeThreadId;
+                            final latest = t.latestPlan;
+                            final subParts = <String>[
+                              if (latest != null)
+                                '${latest.plan.name}  ¥${latest.midTotalYuan}',
+                              _formatTime(t.updatedAt),
+                            ].where((s) => s.isNotEmpty).join('  ');
+
+                            return ListTile(
+                              dense: true,
+                              contentPadding: const EdgeInsets.only(
+                                left: 12,
+                                right: 4,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius:
+                                    BorderRadius.circular(kInnerRadius),
+                              ),
+                              selected: isCurrent,
+                              selectedTileColor:
+                                  scheme.primary.withValues(alpha: 0.08),
+                              title: Text(
+                                t.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleSmall?.copyWith(
+                                  fontWeight: isCurrent
+                                      ? FontWeight.w700
+                                      : FontWeight.w600,
+                                  color: isCurrent
+                                      ? scheme.primary
+                                      : scheme.onSurface,
+                                ),
+                              ),
+                              subtitle: subParts.isEmpty
+                                  ? null
+                                  : Text(
+                                      subParts,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style:
+                                          theme.textTheme.bodySmall?.copyWith(
+                                        color: scheme.onSurfaceVariant,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                      ),
+                                    ),
+                              trailing: IconButton(
+                                tooltip: '删除记录',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: () => onDelete(t),
+                                icon: Icon(
+                                  Icons.delete_outline,
+                                  size: 19,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                              onTap: () => onSelect(t),
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// AI 装机逐字柔显吐词动画：前沿 3 字平滑淡入，完成后自动落回普通 Text
+class _StreamingReply extends StatefulWidget {
+  const _StreamingReply({
+    super.key,
+    required this.text,
+    required this.textStyle,
+    this.tradeNote = '',
+    this.tradeStyle,
+    required this.animate,
+    this.compact = false,
+    this.onProgress,
+    this.onCompleted,
+  });
+
+  final String text;
+  final TextStyle? textStyle;
+  final String tradeNote;
+  final TextStyle? tradeStyle;
+  final bool animate;
+  final bool compact;
+  final VoidCallback? onProgress;
+  final VoidCallback? onCompleted;
+
+  @override
+  State<_StreamingReply> createState() => _StreamingReplyState();
+}
+
+class _StreamingReplyState extends State<_StreamingReply>
+    with SingleTickerProviderStateMixin {
+  static const double _tailChars = 3.0;
+
+  late List<String> _mainUnits;
+  late List<String> _tradeUnits;
+  late final AnimationController _ctrl;
+  int _lastProgressMark = 0;
+  bool _notifiedDone = false;
+
+  int get _totalUnits => _mainUnits.length + _tradeUnits.length;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncUnits();
+    final total = _totalUnits;
+    final ms = total == 0
+        ? 0
+        : (widget.compact
+            ? (total * 22).clamp(320, 950)
+            : (total * 30).clamp(380, 1750));
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: Duration(milliseconds: ms),
+    )
+      ..addListener(_onTick)
+      ..addStatusListener(_onStatus);
+
+    if (!widget.animate || total == 0) {
+      _ctrl.value = 1.0;
+      _notifiedDone = true;
+    } else {
+      _ctrl.forward();
+    }
+  }
+
+  void _syncUnits() {
+    _mainUnits = widget.text.characters.toList(growable: false);
+    _tradeUnits = widget.tradeNote.isEmpty
+        ? const <String>[]
+        : widget.tradeNote.characters.toList(growable: false);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if ((MediaQuery.maybeDisableAnimationsOf(context) ?? false) &&
+        !_ctrl.isCompleted) {
+      _finishImmediately();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _StreamingReply oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text ||
+        oldWidget.tradeNote != widget.tradeNote) {
+      _syncUnits();
+    }
+    if (!widget.animate && !_ctrl.isCompleted) {
+      _finishImmediately();
+    }
+  }
+
+  void _finishImmediately() {
+    _ctrl.value = 1.0;
+    if (!_notifiedDone) {
+      _notifiedDone = true;
+      widget.onCompleted?.call();
+    }
+  }
+
+  void _onTick() {
+    if (widget.onProgress == null) return;
+    final total = _totalUnits;
+    if (total == 0) return;
+    final shown = (_ctrl.value * total).floor();
+    if (shown - _lastProgressMark >= 18) {
+      _lastProgressMark = shown;
+      widget.onProgress!.call();
+    }
+  }
+
+  void _onStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed && !_notifiedDone) {
+      _notifiedDone = true;
+      widget.onProgress?.call();
+      widget.onCompleted?.call();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.removeListener(_onTick);
+    _ctrl.removeStatusListener(_onStatus);
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Widget _buildStreamParagraph({
+    required String fullText,
+    required List<String> units,
+    required double localCursor,
+    required TextStyle resolvedStyle,
+  }) {
+    if (units.isEmpty) return const SizedBox.shrink();
+    final solid = (localCursor - _tailChars).floor().clamp(0, units.length);
+    if (solid >= units.length) {
+      return Text(fullText, style: resolvedStyle);
+    }
+    final tipEnd = localCursor.ceil().clamp(solid, units.length);
+    final baseColor = resolvedStyle.color!;
+    final spans = <InlineSpan>[
+      if (solid > 0) TextSpan(text: units.sublist(0, solid).join()),
+      for (var i = solid; i < tipEnd; i++)
+        TextSpan(
+          text: units[i],
+          style: resolvedStyle.copyWith(
+            color: baseColor.withValues(
+              alpha: baseColor.a * _smoothTail((localCursor - i) / _tailChars),
+            ),
+          ),
+        ),
+    ];
+    return Text.rich(TextSpan(style: resolvedStyle, children: spans));
+  }
+
+  double _smoothTail(double x) {
+    final t = x.clamp(0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fallbackColor = Theme.of(context).colorScheme.onSurface;
+    final mainStyle =
+        (widget.textStyle ?? const TextStyle()).copyWith(
+      color: widget.textStyle?.color ?? fallbackColor,
+    );
+    final tradeStyle =
+        (widget.tradeStyle ?? const TextStyle()).copyWith(
+      color: widget.tradeStyle?.color ?? fallbackColor,
+    );
+
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (context, _) {
+        if (_ctrl.isCompleted || _totalUnits == 0) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(widget.text, style: mainStyle),
+              if (widget.tradeNote.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(widget.tradeNote, style: tradeStyle),
+              ],
+            ],
+          );
+        }
+
+        final cursor = _ctrl.value * (_totalUnits + _tailChars);
+        final tradeCursor = cursor - _mainUnits.length;
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _buildStreamParagraph(
+              fullText: widget.text,
+              units: _mainUnits,
+              localCursor: cursor,
+              resolvedStyle: mainStyle,
+            ),
+            if (_tradeUnits.isNotEmpty && tradeCursor > 0) ...[
+              const SizedBox(height: 4),
+              _buildStreamParagraph(
+                fullText: widget.tradeNote,
+                units: _tradeUnits,
+                localCursor: tradeCursor,
+                resolvedStyle: tradeStyle,
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// 推荐方案卡片轻柔浮现：仅在刚生成的那一轮与吐词衔接淡入，不重复触发
+class _CardReveal extends StatefulWidget {
+  const _CardReveal({
+    super.key,
+    required this.animate,
+    required this.child,
+  });
+
+  final bool animate;
+  final Widget child;
+
+  @override
+  State<_CardReveal> createState() => _CardRevealState();
+}
+
+class _CardRevealState extends State<_CardReveal>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 360),
+    );
+    if (!widget.animate) {
+      _ctrl.value = 1.0;
+    } else {
+      _ctrl.forward();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if ((MediaQuery.maybeDisableAnimationsOf(context) ?? false) &&
+        !_ctrl.isCompleted) {
+      _ctrl.value = 1.0;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _CardReveal oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.animate && !_ctrl.isCompleted) {
+      _ctrl.value = 1.0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      child: widget.child,
+      builder: (context, child) {
+        final done = _ctrl.isCompleted;
+        final t = done ? 1.0 : kGlassMotionCurve.transform(_ctrl.value.clamp(0.0, 1.0));
+        return Opacity(
+          opacity: t,
+          child: Transform.translate(
+            offset: Offset(0, 12.0 * (1.0 - t)),
+            child: child,
+          ),
+        );
+      },
+    );
+  }
+}

@@ -374,7 +374,7 @@ const Map<String, String> kRadarAxisDescriptions = {
   'video': '按 4K 剪辑估算：综合单核、多核、显卡、短板、显存与内存，内存低于 32GB 会明显扣分',
   'general': '30% 单核 + 30% 多核 + 25% 显卡 + 15% 三者最弱项，再乘以内存容量系数',
   'ai': '显卡算力与显存容量调和平均，再乘以系统内存系数，并附对应加速后端核对提示',
-  'stability': '按电源额定功率相对负载目标的供电余量评估，存在兼容问题时强制限顶（1 级 15%、2 级 35%）',
+  'stability': '综合电源供电余量、兼容等级以及二手/拆机/寨板/矿潮老卡等硬件老化与质保风险评估',
 };
 
 /// 识别带 3D V-Cache 后缀的锐龙 X3D / X3D2 型号
@@ -640,6 +640,17 @@ RadarSummary computeRadarSummary(BuildPlan plan, List<HardwareSpec> lib) {
     a['stability'] = fallbackByLevel[(compat.level - 1).clamp(0, 4)];
     notes.remove('缺电源额定功率');
     notes.add('未识别电源额定功率，稳定性暂按兼容等级估算');
+  }
+
+  // 4) 二手/淘金/寨板/矿潮老卡/裸机架等真实硬件老化与质保风险修正（现代全新件扣分为 0）
+  final rel = _hardwareReliabilityPenalty(plan, lib);
+  if (rel.penalty > 0 || rel.cap < 1.0) {
+    final baseStab = a['stability']!;
+    a['stability'] =
+        math.min(rel.cap, baseStab - rel.penalty).clamp(0.10, 1.0).toDouble();
+    if (rel.reasons.isNotEmpty) {
+      notes.add('含${rel.reasons.join('、')}，稳定性已按硬件老化与质保风险下调');
+    }
   }
 
   // 仅在选配了独立显卡时展示 AI 加速后端提示
@@ -1177,6 +1188,137 @@ double? parseVramGbFromModel(String model) {
 bool _mbPowerOk(BuildPlan plan, List<HardwareSpec> lib) {
   final phases = _specNum(plan['motherboard'], '供电', lib);
   return phases != null && phases >= kMbPhaseThreshold;
+}
+
+/// 评估二手/淘金/寨板/矿潮老卡/拆机电源等硬件老化与质保风险对稳定性的折减
+({double penalty, double cap, List<String> reasons}) _hardwareReliabilityPenalty(
+  BuildPlan plan,
+  List<HardwareSpec> lib,
+) {
+  var penalty = 0.0;
+  var cap = 1.0;
+  final reasons = <String>[];
+
+  String? specText(HardwareSpec? spec, String label) {
+    if (spec == null) return null;
+    for (final s in spec.specs) {
+      if (s.label == label) return s.value;
+    }
+    return null;
+  }
+
+  int? releaseYearOf(HardwareSpec? spec) {
+    final raw = specText(spec, '发行日期');
+    if (raw == null) return null;
+    final m = RegExp(r'(20\d{2}|19\d{2})').firstMatch(raw);
+    return m == null ? null : int.tryParse(m.group(1)!);
+  }
+
+  bool isSalvageMarked(PlanComponent? comp, HardwareSpec? spec) {
+    final cond = specText(spec, '成色') ?? '';
+    if (cond.contains('二手') || cond.contains('淘金') || cond.contains('拆机')) {
+      return true;
+    }
+    if (comp == null) return false;
+    final text = '${comp.brand} ${comp.model}';
+    return RegExp(r'二手|淘金|拆机|清仓|翻新|矿卡|杂牌').hasMatch(text);
+  }
+
+  // 1) 二手/拆机电源：电容老化与纹波风险最高，限制整机稳定性上限
+  final psu = plan['psu'];
+  final psuSpec = psu == null ? null : findSpec(psu.category, psu.model, lib);
+  if (isSalvageMarked(psu, psuSpec)) {
+    penalty += 0.18;
+    cap = math.min(cap, 0.72);
+    reasons.add('二手拆机电源');
+  }
+
+  // 2) 寨板 / X99 / 停产十年前老平台主板
+  final mb = plan['motherboard'];
+  if (mb != null) {
+    final mbSpec = findSpec(mb.category, mb.model, lib);
+    final mbChip = specText(mbSpec, '芯片组') ?? '';
+    final mbSock = (specText(mbSpec, '插槽') ?? '').toUpperCase();
+    final mbYear = releaseYearOf(mbSpec);
+    final mbText = '${mb.brand} ${mb.model} $mbChip';
+    if (RegExp(r'寨板|华南|精粤|机械师|X99|X79', caseSensitive: false)
+        .hasMatch(mbText)) {
+      penalty += 0.15;
+      cap = math.min(cap, 0.75);
+      reasons.add('X99/寨板平台');
+    } else if (isSalvageMarked(mb, mbSpec) ||
+        (mbYear != null && mbYear <= 2018) ||
+        const {'LGA1155', 'LGA1150', 'LGA2011', 'LGA2011-3', 'AM3+'}
+            .contains(mbSock)) {
+      penalty += 0.08;
+      cap = math.min(cap, 0.85);
+      reasons.add('停产老旧主板');
+    }
+  }
+
+  // 3) 矿潮高危卡 / 二手翻新卡 / 2018 年及更早老旧显卡
+  final gpu = plan['gpu'];
+  if (gpu != null) {
+    final gpuSpec = findSpec(gpu.category, gpu.model, lib);
+    final gpuYear = releaseYearOf(gpuSpec);
+    final isMiningEra = RegExp(
+      r'RX\s*(?:470|480|570|580|590|VEGA\s*56|VEGA\s*64|5700)|GTX\s*(?:1060|1070|1080)|RTX\s*2060|P106|CMP|矿卡',
+      caseSensitive: false,
+    ).hasMatch(gpu.model);
+    if (isSalvageMarked(gpu, gpuSpec) || isMiningEra) {
+      penalty += 0.12;
+      cap = math.min(cap, 0.85);
+      reasons.add('矿潮/二手老显卡');
+    } else if (gpuYear != null && gpuYear <= 2018) {
+      penalty += 0.08;
+      reasons.add('停产老旧显卡');
+    }
+  }
+
+  // 4) 洋垃圾至强 / 魔改 CPU / 停产多年老处理器
+  final cpu = plan['cpu'];
+  if (cpu != null) {
+    final cpuSpec = findSpec(cpu.category, cpu.model, lib);
+    final cpuYear = releaseYearOf(cpuSpec);
+    if (isSalvageMarked(cpu, cpuSpec) ||
+        RegExp(r'至强|XEON|QTJ|魔改', caseSensitive: false).hasMatch(cpu.model) ||
+        (cpuYear != null && cpuYear <= 2017)) {
+      penalty += 0.06;
+      reasons.add('洋垃圾/老旧处理器');
+    }
+  }
+
+  // 5) 二手清仓固态
+  final hasSalvageSsd = plan.storages.any((st) {
+    final stSpec = findSpec(st.category, st.model, lib);
+    return isSalvageMarked(st, stSpec);
+  });
+  if (hasSalvageSsd) {
+    penalty += 0.06;
+    reasons.add('二手固态');
+  }
+
+  // 6) 服务器拆机 ECC / DDR3 老内存
+  final ram = plan['ram'];
+  if (ram != null) {
+    final ramSpec = findSpec(ram.category, ram.model, lib);
+    final ramUp = ram.model.toUpperCase();
+    if (isSalvageMarked(ram, ramSpec) ||
+        ramUp.contains('ECC') ||
+        ramUp.contains('DDR3')) {
+      penalty += 0.03;
+      reasons.add('拆机/老代内存');
+    }
+  }
+
+  // 7) 开放式裸机鞋盒架（防尘防静电与碰撞风险）
+  final pcCase = plan['case'];
+  if (pcCase != null && RegExp(r'裸机|鞋盒|开放式').hasMatch(pcCase.model)) {
+    penalty += 0.06;
+    reasons.add('开放式裸机架');
+  }
+
+  return (penalty: penalty, cap: cap, reasons: reasons);
 }
 
 String _fmt(double p) =>

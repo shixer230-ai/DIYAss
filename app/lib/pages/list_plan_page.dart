@@ -50,31 +50,50 @@ class _ListPlanPageState extends State<ListPlanPage>
 
   @override
   Widget build(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    final topClearance = mq.padding.top + kGlassSegmentedHeight;
     return Scaffold(
-      body: SafeArea(
-        bottom: false,
-        child: Column(
-          children: [
-            GlassSegmentedBar(
-              labels: const ['整机方案', '硬件清单'],
-              selectedIndex: _index,
-              onSelected: (i) => _tab.animateTo(i),
+      // 不在容器壳层随键盘重排两个 Tab，交由当前活跃子页单独避让键盘
+      resizeToAvoidBottomInset: false,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          // 注入顶部分段条占位 padding：列表和详情都能顺滑滚到半透明模糊分段条后方
+          MediaQuery(
+            data: mq.copyWith(
+              padding: mq.padding.copyWith(top: topClearance),
             ),
-            Expanded(
-              child: TabBarView(
-                controller: _tab,
-                physics: const NeverScrollableScrollPhysics(),
-                children: [
-                  BuildPlanPage(isActive: widget.isActive && _index == 0),
-                  HardwareListPage(
+            child: TabBarView(
+              controller: _tab,
+              physics: const NeverScrollableScrollPhysics(),
+              children: [
+                HeroMode(
+                  enabled: _index == 0,
+                  child: BuildPlanPage(isActive: widget.isActive && _index == 0),
+                ),
+                HeroMode(
+                  enabled: _index == 1,
+                  child: HardwareListPage(
                     onOpenPlan: () => _tab.animateTo(0),
                     isActive: widget.isActive && _index == 1,
                   ),
-                ],
+                ),
+              ],
+            ),
+          ),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: GlassTopChrome(
+              child: GlassSegmentedBar(
+                labels: const ['整机方案', '硬件清单'],
+                selectedIndex: _index,
+                onSelected: (i) => _tab.animateTo(i),
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

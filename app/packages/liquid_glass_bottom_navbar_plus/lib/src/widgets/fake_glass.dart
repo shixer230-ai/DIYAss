@@ -28,7 +28,7 @@ class FakeGlass extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final a11y = A11yResolver.resolve(MediaQuery.of(context), settings);
+    final a11y = A11yResolver.resolveOf(context, settings);
     return GlassFieldLayer(
       borderRadius: borderRadius,
       settings: settings,

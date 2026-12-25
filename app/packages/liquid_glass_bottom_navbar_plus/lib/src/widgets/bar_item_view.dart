@@ -16,6 +16,7 @@ class BarItemView extends StatefulWidget {
     required this.selectedIconColor,
     required this.labelStyle,
     required this.selectedLabelStyle,
+    this.subtitleStyle,
     required this.onTap,
     required this.disableAnimations,
     this.onPressDown,
@@ -43,6 +44,9 @@ class BarItemView extends StatefulWidget {
 
   /// Style for the selected label.
   final TextStyle selectedLabelStyle;
+
+  /// Optional style for the secondary subtitle line.
+  final TextStyle? subtitleStyle;
 
   /// Called when the item is tapped.
   final VoidCallback onTap;
@@ -100,6 +104,15 @@ class _BarItemViewState extends State<BarItemView> {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: style.copyWith(color: color),
+          ),
+        if (widget.showLabel && widget.item.subtitle != null)
+          Text(
+            widget.item.subtitle!,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: (widget.subtitleStyle ?? style).copyWith(
+              color: color.withValues(alpha: widget.selected ? 0.90 : 0.72),
+            ),
           ),
       ],
     );

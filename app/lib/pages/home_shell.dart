@@ -37,31 +37,61 @@ class _HomeShellState extends State<HomeShell> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final navLabel = theme.textTheme.labelSmall ?? const TextStyle();
-    final safeBottom = MediaQuery.of(context).viewPadding.bottom;
+    final safeBottom = MediaQuery.viewPaddingOf(context).bottom;
     final pages = [
-      ListPlanPage(isActive: _index == 0),
-      AnalysisPage(isActive: _index == 1),
-      CatalogPage(onOpenPlanTab: _openPlanTab),
-      ProfilePage(onOpenPlanTab: _openPlanTab),
+      HeroMode(enabled: _index == 0, child: ListPlanPage(isActive: _index == 0)),
+      HeroMode(enabled: _index == 1, child: AnalysisPage(isActive: _index == 1)),
+      HeroMode(
+        enabled: _index == 2,
+        child: CatalogPage(onOpenPlanTab: _openPlanTab),
+      ),
+      HeroMode(
+        enabled: _index == 3,
+        child: ProfilePage(onOpenPlanTab: _openPlanTab),
+      ),
     ];
     return Scaffold(
       extendBody: true,
-      body: IndexedStack(index: _index, children: pages),
-      bottomNavigationBar: GlassPressFeedback(
-        clipInsets: EdgeInsets.fromLTRB(12, 8, 12, 12 + safeBottom),
-        child: LiquidGlassBottomBar(
-          items: _kNavItems,
-          selectedIndex: _index,
-          onDestinationSelected: _switchTo,
-          height: 68,
-          margin: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-          theme: LiquidGlassBarTheme(
-            iconColor: scheme.onSurfaceVariant,
-            selectedIconColor: scheme.primary,
-            labelStyle: navLabel.copyWith(fontWeight: FontWeight.w500),
-            selectedLabelStyle: navLabel.copyWith(fontWeight: FontWeight.w600),
-            pillColor: scheme.primary.withValues(alpha: 0.14),
-            showLabels: true,
+      // 键盘弹出时不抬升底部液态玻璃导航，避免逐帧重绘折射着色器造成卡顿，子页自行避让键盘
+      resizeToAvoidBottomInset: false,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          RepaintBoundary(
+            child: IndexedStack(index: _index, children: pages),
+          ),
+          // 主页面尾部零接缝渐进模糊：与顶部同等强度，让滚动卡片在进入底部悬浮导航栏前平滑柔焦
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: bottomNavClearance(context) + 32,
+            child: const IgnorePointer(
+              child: ProgressiveEdgeBlur(
+                direction: ProgressiveBlurDirection.bottom,
+                maxRadius: 22.0,
+              ),
+            ),
+          ),
+        ],
+      ),
+      bottomNavigationBar: RepaintBoundary(
+        child: GlassPressFeedback(
+          clipInsets: EdgeInsets.fromLTRB(12, 8, 12, 12 + safeBottom),
+          child: LiquidGlassBottomBar(
+            items: _kNavItems,
+            selectedIndex: _index,
+            onDestinationSelected: _switchTo,
+            height: 68,
+            margin: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+            theme: LiquidGlassBarTheme(
+              iconColor: scheme.onSurfaceVariant,
+              selectedIconColor: scheme.primary,
+              labelStyle: navLabel.copyWith(fontWeight: FontWeight.w500),
+              selectedLabelStyle: navLabel.copyWith(fontWeight: FontWeight.w600),
+              pillColor: scheme.primary.withValues(alpha: 0.14),
+              showLabels: true,
+            ),
           ),
         ),
       ),

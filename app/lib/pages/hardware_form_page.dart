@@ -132,13 +132,20 @@ class _HardwareFormPageState extends State<HardwareFormPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      extendBodyBehindAppBar: true,
+      appBar: GlassAppBar(
         title: Text(_categoryLocked ? '录入 $_category' : '录入硬件'),
       ),
       body: Form(
         key: _formKey,
         child: ListView(
-          padding: const EdgeInsets.all(16),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: EdgeInsets.fromLTRB(
+            16,
+            glassAppBarClearance(context) + 16,
+            16,
+            24 + MediaQuery.paddingOf(context).bottom,
+          ),
           children: [
             Card(
               child: Padding(

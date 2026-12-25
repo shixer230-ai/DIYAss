@@ -68,53 +68,64 @@ class ProfilePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: SafeArea(
-        bottom: false,
-        child: ListenableBuilder(
-          listenable: ThemeController.instance,
-          builder: (context, _) {
-            final theme = Theme.of(context);
-            return CustomScrollView(
-              slivers: [
-                SliverAppBar(
-                  pinned: false,
-                  floating: false,
-                  backgroundColor: Colors.transparent,
-                  surfaceTintColor: Colors.transparent,
-                  title: const Text('我的'),
-                ),
-                SliverPadding(
-                  padding: EdgeInsets.fromLTRB(
-                    12,
-                    12,
-                    12,
-                    12 + bottomNavClearance(context),
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          ListenableBuilder(
+            listenable: ThemeController.instance,
+            builder: (context, _) {
+              final theme = Theme.of(context);
+              return CustomScrollView(
+                slivers: [
+                  SliverAppBar(
+                    pinned: false,
+                    floating: false,
+                    backgroundColor: Colors.transparent,
+                    surfaceTintColor: Colors.transparent,
+                    title: const Text('我的'),
                   ),
-                  sliver: SliverList(
-                    delegate: SliverChildListDelegate([
-                      _accountCard(context, theme),
-                      const SizedBox(height: 16),
-                      _sectionTitle(theme, '背景'),
-                      _backgroundCard(theme, context),
-                      const SizedBox(height: 16),
-                      _sectionTitle(theme, '主题色'),
-                      _seedCard(theme),
-                      const SizedBox(height: 16),
-                      _sectionTitle(theme, '外观'),
-                      _appearanceCard(theme),
-                      const SizedBox(height: 16),
-                      _sectionTitle(theme, '工具'),
-                      _toolsCard(theme, context),
-                      const SizedBox(height: 16),
-                      _sectionTitle(theme, '关于'),
-                      _aboutCard(context, theme),
-                    ]),
+                  SliverPadding(
+                    padding: EdgeInsets.fromLTRB(
+                      12,
+                      12,
+                      12,
+                      12 + bottomNavClearance(context),
+                    ),
+                    sliver: SliverList(
+                      delegate: SliverChildListDelegate([
+                        _accountCard(context, theme),
+                        const SizedBox(height: 16),
+                        _sectionTitle(theme, '背景'),
+                        _backgroundCard(theme, context),
+                        const SizedBox(height: 16),
+                        _seedHeader(theme),
+                        _seedCard(theme),
+                        const SizedBox(height: 16),
+                        _sectionTitle(theme, '外观'),
+                        _appearanceCard(theme),
+                        const SizedBox(height: 16),
+                        _sectionTitle(theme, '工具'),
+                        _toolsCard(theme, context),
+                        const SizedBox(height: 16),
+                        _sectionTitle(theme, '关于'),
+                        _aboutCard(context, theme),
+                      ]),
+                    ),
                   ),
-                ),
-              ],
-            );
-          },
-        ),
+                ],
+              );
+            },
+          ),
+          const Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: GlassTopChrome(
+              featherHeight: 14,
+              child: SizedBox.shrink(),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -221,7 +232,9 @@ class ProfilePage extends StatelessWidget {
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.push(
                     context,
-                    MaterialPageRoute(builder: (_) => const AccountPage()),
+                    GlassPageRoute(
+                      builder: (_) => const AccountPage(),
+                    ),
                   ),
                 );
               }
@@ -309,10 +322,10 @@ class ProfilePage extends StatelessWidget {
                 shape: BoxShape.circle,
                 border: Border.all(color: theme.colorScheme.surface, width: 2),
               ),
-              child: const Icon(
+              child: Icon(
                 Icons.camera_alt,
                 size: 12,
-                color: Colors.white,
+                color: theme.colorScheme.onPrimary,
               ),
             ),
           ),
@@ -357,62 +370,144 @@ class ProfilePage extends StatelessWidget {
     );
   }
 
-  Widget _seedCard(ThemeData theme) {
-    final current = ThemeController.instance.seed.toARGB32();
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              spacing: 14,
-              runSpacing: 12,
-              children: [
-                for (final option in kSeedOptions)
-                  _swatch(theme, option, current == option.color.toARGB32()),
-              ],
+  String _currentSeedName() {
+    final c = ThemeController.instance;
+    if (c.useSystemSeed) return '系统主题色（黑白）';
+    final v = c.seed.toARGB32();
+    for (final o in kSeedOptions) {
+      if (o.color.toARGB32() == v) return o.name;
+    }
+    return '';
+  }
+
+  Widget _seedHeader(ThemeData theme) {
+    final name = _currentSeedName();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+      child: Row(
+        children: [
+          Text(
+            '主题色',
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+              fontWeight: FontWeight.w600,
             ),
-            const SizedBox(height: 4),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                onPressed: () => ThemeController.instance.setSeed(kDefaultSeed),
-                icon: const Icon(Icons.refresh, size: 18),
-                label: const Text('恢复默认主题色'),
+          ),
+          const Spacer(),
+          if (name.isNotEmpty)
+            Text(
+              name,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
+        ],
+      ),
+    );
+  }
+
+  Widget _seedCard(ThemeData theme) {
+    final c = ThemeController.instance;
+    final useSystem = c.useSystemSeed;
+    final current = c.seed.toARGB32();
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+        child: Row(
+          children: [
+            Expanded(child: _systemSwatch(theme, useSystem)),
+            for (final option in kSeedOptions)
+              Expanded(
+                child: _swatch(
+                  theme,
+                  option,
+                  !useSystem && current == option.color.toARGB32(),
+                ),
+              ),
           ],
         ),
       ),
     );
   }
 
-  Widget _swatch(ThemeData theme, SeedOption option, bool selected) {
-    return InkWell(
-      customBorder: const CircleBorder(),
-      onTap: () => ThemeController.instance.setSeed(option.color),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 44,
-            height: 44,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: option.color,
-              shape: BoxShape.circle,
-              border: selected
-                  ? Border.all(color: theme.colorScheme.onSurface, width: 3)
+  Widget _systemSwatch(ThemeData theme, bool selected) {
+    final scheme = theme.colorScheme;
+    return Tooltip(
+      message: '系统主题色（黑白）',
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: () => ThemeController.instance.setUseSystemSeed(),
+        child: SizedBox(
+          height: 44,
+          child: Center(
+            child: Container(
+              width: 28,
+              height: 28,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: const LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    Color(0xFF18181B),
+                    Color(0xFF18181B),
+                    Color(0xFFF4F4F5),
+                    Color(0xFFF4F4F5),
+                  ],
+                  stops: [0.0, 0.5, 0.5, 1.0],
+                ),
+                border: Border.all(
+                  color: selected
+                      ? scheme.onSurface
+                      : scheme.outlineVariant.withValues(alpha: 0.7),
+                  width: selected ? 2.5 : 0.75,
+                ),
+              ),
+              child: selected
+                  ? Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: scheme.onSurface,
+                        border: Border.all(color: scheme.surface, width: 1.5),
+                      ),
+                    )
                   : null,
             ),
-            child: selected
-                ? const Icon(Icons.check, color: Colors.white, size: 22)
-                : null,
           ),
-          const SizedBox(height: 4),
-          Text(option.name, style: theme.textTheme.labelSmall),
-        ],
+        ),
+      ),
+    );
+  }
+
+  Widget _swatch(ThemeData theme, SeedOption option, bool selected) {
+    return Tooltip(
+      message: option.name,
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: () => ThemeController.instance.setSeed(option.color),
+        child: SizedBox(
+          height: 44,
+          child: Center(
+            child: Container(
+              width: 28,
+              height: 28,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: option.color,
+                shape: BoxShape.circle,
+                border: selected
+                    ? Border.all(color: theme.colorScheme.onSurface, width: 2.5)
+                    : null,
+              ),
+              child: selected
+                  ? const Icon(Icons.check, color: Colors.white, size: 15)
+                  : null,
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -570,7 +665,7 @@ class ProfilePage extends StatelessWidget {
           ListTile(
             leading: Icon(Icons.favorite, color: context.appColors.like),
             title: const Text('增加云服务额度'),
-            subtitle: const Text('捐赠支持后，增加 AI 分析、云方案额度'),
+            subtitle: const Text('捐赠支持后，提升 AI 分析、AI 装机与云方案额度'),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _openDonate(context),
           ),
@@ -590,7 +685,7 @@ class ProfilePage extends StatelessWidget {
                 title: Text(isDonator ? 'donator 已开通' : '开通 donator'),
                 subtitle: Text(
                   isDonator
-                      ? '感谢支持，专属标识、50 次 AI、5 次云方案已生效'
+                      ? '感谢支持，专属标识、50 次 AI、30 万装机额度、5 次云方案已生效'
                       : '捐赠后填订单号自动开通',
                 ),
                 trailing: isDonator
@@ -672,14 +767,18 @@ class ProfilePage extends StatelessWidget {
   void _showVersionLog(BuildContext context) {
     Navigator.push(
       context,
-      MaterialPageRoute(builder: (_) => const _VersionLogPage()),
+      GlassPageRoute(
+        builder: (_) => const _VersionLogPage(),
+      ),
     );
   }
 
   void _openDisclaimer(BuildContext context) {
     Navigator.push(
       context,
-      MaterialPageRoute(builder: (_) => const _DisclaimerPage()),
+      GlassPageRoute(
+        builder: (_) => const _DisclaimerPage(),
+      ),
     );
   }
 
@@ -726,9 +825,17 @@ class _DisclaimerPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(title: const Text('免责声明')),
+      extendBodyBehindAppBar: true,
+      appBar: const GlassAppBar(
+        title: Text('免责声明'),
+      ),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          glassAppBarClearance(context) + 16,
+          16,
+          24 + MediaQuery.paddingOf(context).bottom,
+        ),
         children: [
           Text(
             '使用本应用前，请阅读以下说明',
@@ -800,9 +907,17 @@ class _VersionLogPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(title: const Text('版本更新日志')),
+      extendBodyBehindAppBar: true,
+      appBar: const GlassAppBar(
+        title: Text('版本更新日志'),
+      ),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          glassAppBarClearance(context) + 16,
+          16,
+          24 + MediaQuery.paddingOf(context).bottom,
+        ),
         children: [
           for (final entry in kVersionLog) ...[
             Text(

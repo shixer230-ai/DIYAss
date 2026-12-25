@@ -10,6 +10,7 @@ class LiquidGlassBarItem {
     this.icon,
     this.selectedIcon,
     required this.label,
+    this.subtitle,
     this.tooltip,
     this.tint,
     this.semanticLabel,
@@ -27,6 +28,9 @@ class LiquidGlassBarItem {
 
   /// The text label shown beneath/next to the icon.
   final String label;
+
+  /// Optional compact second line shown beneath [label] (e.g. price tag).
+  final String? subtitle;
 
   /// Optional tooltip; defaults to [label] when null.
   final String? tooltip;

@@ -13,6 +13,7 @@ class LiquidGlassBarTheme extends ThemeExtension<LiquidGlassBarTheme> {
     this.selectedIconColor,
     this.labelStyle,
     this.selectedLabelStyle,
+    this.subtitleStyle,
     this.pillColor,
     this.showLabels = true,
   });
@@ -28,6 +29,9 @@ class LiquidGlassBarTheme extends ThemeExtension<LiquidGlassBarTheme> {
 
   /// Text style for the selected label.
   final TextStyle? selectedLabelStyle;
+
+  /// Optional text style for a destination's secondary subtitle line.
+  final TextStyle? subtitleStyle;
 
   /// Fill color of the selection pill.
   final Color? pillColor;
@@ -75,6 +79,7 @@ class LiquidGlassBarTheme extends ThemeExtension<LiquidGlassBarTheme> {
       selectedIconColor: other.selectedIconColor,
       labelStyle: other.labelStyle,
       selectedLabelStyle: other.selectedLabelStyle,
+      subtitleStyle: other.subtitleStyle,
       pillColor: other.pillColor,
       showLabels: other.showLabels,
     );
@@ -86,6 +91,7 @@ class LiquidGlassBarTheme extends ThemeExtension<LiquidGlassBarTheme> {
     Color? selectedIconColor,
     TextStyle? labelStyle,
     TextStyle? selectedLabelStyle,
+    TextStyle? subtitleStyle,
     Color? pillColor,
     bool? showLabels,
   }) {
@@ -94,6 +100,7 @@ class LiquidGlassBarTheme extends ThemeExtension<LiquidGlassBarTheme> {
       selectedIconColor: selectedIconColor ?? this.selectedIconColor,
       labelStyle: labelStyle ?? this.labelStyle,
       selectedLabelStyle: selectedLabelStyle ?? this.selectedLabelStyle,
+      subtitleStyle: subtitleStyle ?? this.subtitleStyle,
       pillColor: pillColor ?? this.pillColor,
       showLabels: showLabels ?? this.showLabels,
     );
@@ -118,6 +125,7 @@ class LiquidGlassBarTheme extends ThemeExtension<LiquidGlassBarTheme> {
         other.selectedLabelStyle,
         t,
       ),
+      subtitleStyle: TextStyle.lerp(subtitleStyle, other.subtitleStyle, t),
       pillColor: Color.lerp(pillColor, other.pillColor, t),
       showLabels: t < 0.5 ? showLabels : other.showLabels,
     );

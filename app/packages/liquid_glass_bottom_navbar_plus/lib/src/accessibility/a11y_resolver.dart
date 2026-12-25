@@ -69,4 +69,19 @@ abstract final class A11yResolver {
       textScaler: media.textScaler,
     );
   }
+
+  /// Subscribes only to the individual MediaQuery aspects needed for a11y so
+  /// keyboard viewInsets animations do not rebuild the glass bar every frame.
+  static ResolvedA11y resolveOf(
+    BuildContext context,
+    LiquidGlassSettings settings,
+  ) {
+    return ResolvedA11y(
+      disableAnimations: MediaQuery.disableAnimationsOf(context),
+      highContrast: MediaQuery.highContrastOf(context),
+      reduceTransparency: settings.reduceTransparency,
+      platformBrightness: MediaQuery.platformBrightnessOf(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    );
+  }
 }

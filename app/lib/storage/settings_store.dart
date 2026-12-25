@@ -7,6 +7,7 @@ import '../theme/app_theme.dart';
 class SettingsStore {
   static const _themeModeKey = 'theme_mode';
   static const _themeSeedKey = 'theme_seed';
+  static const _useSystemSeedKey = 'theme_use_system_seed';
   static const _backgroundBlurKey = 'background_blur';
   static const _nicknameKey = 'nickname';
 
@@ -57,6 +58,17 @@ class SettingsStore {
   Future<void> saveSeed(Color color) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_themeSeedKey, color.toARGB32());
+  }
+
+  /// 是否跟随系统主题色（默认关闭，保留已选固定色）
+  Future<bool> loadUseSystemSeed() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_useSystemSeedKey) ?? false;
+  }
+
+  Future<void> saveUseSystemSeed(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_useSystemSeedKey, value);
   }
 
   /// 背景是否模糊（无记录默认不模糊）
