@@ -163,9 +163,14 @@ class _BuildPlanPageState extends State<BuildPlanPage>
       _library = lib;
       _loading = false;
       if (hasCurrent) {
+        final restored = plans.firstWhere((p) => p.id == currentId);
+        _editSnapshot = _copyPlan(restored);
+        _dirty = false;
         _bodyGlobalOrigin = _measureBodyOrigin();
         _detailCtrl.value = 1.0;
       } else {
+        _editSnapshot = null;
+        _dirty = false;
         _detailCtrl.value = 0.0;
       }
     });
@@ -627,7 +632,10 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     await _store.saveAll(_plans);
     await _autoUpload(plan);
     if (!mounted) return;
-    setState(() => _dirty = false);
+    setState(() {
+      _dirty = false;
+      _editSnapshot = _copyPlan(plan);
+    });
 
     final store = HardwareStore();
     final items = await store.loadAll();

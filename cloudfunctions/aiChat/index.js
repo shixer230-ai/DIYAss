@@ -2,6 +2,7 @@
 // 所有密钥只存在云函数环境变量里，App 拿不到也不会打进安装包
 
 const cloudbase = require('@cloudbase/node-sdk');
+const crypto = require('crypto');
 const https = require('https');
 const { URL } = require('url');
 
@@ -389,6 +390,13 @@ function isCatalogItemId(id) {
   return /^(cpu|gpu|mb|ram|ssd|psu|case)_[a-zA-Z0-9_-]{2,56}$/.test(id);
 }
 
+// 共享行情缓存键同时绑定 id 与归一化品类+型号哈希，防止恶意传真 id 配假型号投毒全站缓存
+function quoteCacheDocId(id, category, model, region = 'CN', condition = 'new') {
+  const norm = `${String(category || '').trim()}|${normalizeModelText(model)}`;
+  const hash = crypto.createHash('sha1').update(norm).digest('hex').slice(0, 12);
+  return `q_${id}_${hash}_${region}_${condition}`;
+}
+
 async function checkQuotesRateLimit(uid) {
   try {
     const db = app.database();
@@ -502,14 +510,10 @@ async function checkAndReserveAgentTokens(
       isDonator: donor,
     };
   } catch (e) {
+    // 付费 LLM 额度校验遇数据库异常时 fail-closed，避免故障或未建表时被无限绕过刷取
     return {
-      ok: true,
-      docId,
-      date,
-      reserve: 0,
-      usedBefore: 0,
-      limit,
-      isDonator: donor,
+      error: 'AI 装机额度校验暂不可用，请稍后重试',
+      code: 'AGENT_QUOTA_STORE_ERROR',
     };
   }
 }
@@ -576,6 +580,7 @@ function isPrivateHost(hostname) {
     h === 'localhost' ||
     h.endsWith('.local') ||
     h.endsWith('.internal') ||
+    /^0\./.test(h) ||
     /^127\./.test(h) ||
     /^10\./.test(h) ||
     /^192\.168\./.test(h) ||
@@ -622,7 +627,13 @@ function requestText(urlStr, options = {}, redirectLeft = 2) {
           res.headers.location
         ) {
           res.resume();
-          const nextParsed = new URL(res.headers.location, parsed);
+          let nextParsed;
+          try {
+            nextParsed = new URL(res.headers.location, parsed);
+          } catch (e) {
+            reject(new Error('Invalid redirect URL'));
+            return;
+          }
           const nextOpts = Object.assign({}, options);
           if (nextParsed.hostname !== parsed.hostname && nextOpts.headers) {
             const cleaned = Object.assign({}, nextOpts.headers);
@@ -1004,7 +1015,7 @@ async function handleQuotes(uid, data) {
     if (!id || !isCatalogItemId(id) || !model || !CATEGORY_BOUNDS[category]) continue;
     const canWriteCache = refFen > 0 && isWithinPriceBand(refFen, category, 0, 1);
 
-    const docId = `q_${id}_${region}_${condition}`;
+    const docId = quoteCacheDocId(id, category, model, region, condition);
     let cached = null;
     try {
       const r = await db.collection('market_quotes').doc(docId).get();
@@ -1642,4 +1653,5 @@ exports._test = {
   sanitizeChatRecord,
   stripUnsafeKeys,
   isCatalogItemId,
+  quoteCacheDocId,
 };

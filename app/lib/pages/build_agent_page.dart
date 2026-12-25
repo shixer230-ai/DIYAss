@@ -883,7 +883,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
               ),
             ),
           ],
-          // 底部半透明渐进模糊输入托盘，卡片与消息自然潜入输入框下方
+          // 底部全透明输入托盘，卡片与消息自然潜入悬浮输入胶囊下方
           Positioned(
             left: 0,
             right: 0,
@@ -897,8 +897,8 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     );
 
     final showDrawer = _historyOpen || !_historyCtrl.isDismissed;
-    if (!showDrawer) return mainScaffold;
 
+    // 始终保持恒定根子树结构（PopScope → AnimatedBuilder → Stack），避免开关历史抽屉时卸载重建 mainScaffold
     return PopScope(
       canPop: !_historyOpen,
       onPopInvokedWithResult: (didPop, _) {
@@ -908,22 +908,26 @@ class _BuildAgentPageState extends State<BuildAgentPage>
         animation: _historyCtrl,
         child: mainScaffold,
         builder: (context, content) {
-          final t = _historyMotion.value.clamp(0.0, 1.0);
+          final t = showDrawer ? _historyMotion.value.clamp(0.0, 1.0) : 0.0;
           final pushX = drawerW * t;
           return GestureDetector(
-            onHorizontalDragUpdate: (d) {
-              if (drawerW <= 0) return;
-              _historyCtrl.value =
-                  (_historyCtrl.value + d.delta.dx / drawerW).clamp(0.0, 1.0);
-            },
-            onHorizontalDragEnd: (d) {
-              final vx = d.velocity.pixelsPerSecond.dx;
-              if (vx < -300 || (vx <= 300 && _historyCtrl.value < 0.45)) {
-                _setHistoryOpen(false);
-              } else {
-                _historyCtrl.forward();
-              }
-            },
+            onHorizontalDragUpdate: showDrawer
+                ? (d) {
+                    if (drawerW <= 0) return;
+                    _historyCtrl.value = (_historyCtrl.value + d.delta.dx / drawerW)
+                        .clamp(0.0, 1.0);
+                  }
+                : null,
+            onHorizontalDragEnd: showDrawer
+                ? (d) {
+                    final vx = d.velocity.pixelsPerSecond.dx;
+                    if (vx < -300 || (vx <= 300 && _historyCtrl.value < 0.45)) {
+                      _setHistoryOpen(false);
+                    } else {
+                      _historyCtrl.forward();
+                    }
+                  }
+                : null,
             child: Stack(
               fit: StackFit.expand,
               children: [
@@ -946,31 +950,32 @@ class _BuildAgentPageState extends State<BuildAgentPage>
                     ],
                   ),
                 ),
-                Positioned(
-                  left: -drawerW * (1.0 - t),
-                  top: 0,
-                  bottom: 0,
-                  width: drawerW,
-                  child: _AgentHistoryDrawer(
-                    threads: _history,
-                    activeThreadId:
-                        _messages.isEmpty ? null : _session.sessionId,
-                    hasActiveMessages: _messages.isNotEmpty,
-                    isLoggedIn: AuthService.instance.isLoggedIn,
-                    syncing: _syncingHistory,
-                    onClose: () => _setHistoryOpen(false),
-                    onNewChat: () {
-                      _setHistoryOpen(false);
-                      _startNewChat();
-                    },
-                    onSelect: (thread) {
-                      _setHistoryOpen(false);
-                      _openHistoryThread(thread);
-                    },
-                    onDelete: (thread) => _deleteHistoryThread(thread),
-                    onSync: () => _syncHistoryFromCloud(silent: false),
+                if (showDrawer)
+                  Positioned(
+                    left: -drawerW * (1.0 - t),
+                    top: 0,
+                    bottom: 0,
+                    width: drawerW,
+                    child: _AgentHistoryDrawer(
+                      threads: _history,
+                      activeThreadId:
+                          _messages.isEmpty ? null : _session.sessionId,
+                      hasActiveMessages: _messages.isNotEmpty,
+                      isLoggedIn: AuthService.instance.isLoggedIn,
+                      syncing: _syncingHistory,
+                      onClose: () => _setHistoryOpen(false),
+                      onNewChat: () {
+                        _setHistoryOpen(false);
+                        _startNewChat();
+                      },
+                      onSelect: (thread) {
+                        _setHistoryOpen(false);
+                        _openHistoryThread(thread);
+                      },
+                      onDelete: (thread) => _deleteHistoryThread(thread),
+                      onSync: () => _syncHistoryFromCloud(silent: false),
+                    ),
                   ),
-                ),
               ],
             ),
           );

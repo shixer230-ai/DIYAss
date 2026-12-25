@@ -63,8 +63,11 @@ class _BlurredWallpaperCache {
       }
       final prev = _baked;
       _baked = baked;
-      prev?.dispose();
       version.value++;
+      // 延后到下一帧绘制完成后释放旧纹理，避免转场中尚未重建的 RawImage 读到已释放图像
+      if (prev != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => prev.dispose());
+      }
     } catch (_) {
       // 解码失败时静默回退到实时滤镜，不影响正常显示
     } finally {
