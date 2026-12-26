@@ -114,12 +114,14 @@ class MarketIndexRate {
   final DateTime asOf;
   final DateTime expiresAt;
 
-  bool get isValid =>
+  bool isValidAt(DateTime now) =>
       group.isNotEmpty &&
       level >= 25.0 &&
       level <= 400.0 &&
       anchors >= 3 &&
-      DateTime.now().isBefore(expiresAt);
+      now.isBefore(expiresAt);
+
+  bool get isValid => isValidAt(DateTime.now());
 
   Map<String, dynamic> toJson() => {
         'group': group,
@@ -698,7 +700,7 @@ class PriceEngine {
         e.key,
         Map<String, dynamic>.from(e.value as Map),
       );
-      if (rate != null && rate.isValid) out[rate.group] = rate;
+      if (rate != null && rate.isValidAt(_now)) out[rate.group] = rate;
     }
     return out;
   }
@@ -708,7 +710,7 @@ class PriceEngine {
     var changed = false;
     for (final e in incoming.entries) {
       final idx = e.value;
-      if (!idx.isValid) continue;
+      if (!idx.isValidAt(_now)) continue;
       _marketIndexes[idx.group] = idx;
       final ratio = math.pow(idx.level / 100.0, 0.85).toDouble().clamp(0.45, 2.5);
       if ((ratio - 1.0).abs() < 0.03) continue;

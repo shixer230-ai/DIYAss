@@ -71,10 +71,16 @@ final RegExp _psuMarketing = RegExp(
   r'(?:钛金|铂金|金牌|银牌|铜牌|白牌|全模组|半模组|直出|电源)+',
 );
 
-/// 显卡档位修饰词（跟在芯片数字后面，用于区分不同型号而非非公系列名如 Ultra W / OC）
+/// 显卡档位与变体修饰词（跟在芯片数字后面，用于区分不同核心/显存/移动变体，防错配）
 const List<String> _gpuTierSuffixes = [
   'tisuper',
+  '2048sp',
+  'gddr6x',
+  'mobile',
+  'laptop',
   'super',
+  'g6x',
+  'gme',
   'xtx',
   'gre',
   'xt',
@@ -85,7 +91,7 @@ const List<String> _gpuTierSuffixes = [
   'le',
 ];
 
-/// CPU 档位修饰词（区分 K / KF / KS / X / X3D / X3D2 / Plus 等不同型号）
+/// CPU 档位与移动版修饰词（区分 K / KF / KS / X / X3D / H / HX 等不同型号，防桌面与移动版串号）
 const List<String> _cpuTierSuffixes = [
   'x3d2',
   'x3dv2',
@@ -98,6 +104,9 @@ const List<String> _cpuTierSuffixes = [
   'xt',
   'ge',
   'gt',
+  'hx',
+  'hk',
+  'hs',
   'v4',
   'v3',
   'v2',
@@ -105,9 +114,76 @@ const List<String> _cpuTierSuffixes = [
   'f',
   'x',
   'g',
+  'h',
+  'u',
+  'p',
   't',
   's',
 ];
+
+final RegExp _gpuRiskyInputRe = RegExp(
+  r'魔改|笔记本|移动版|laptop|mobile|mxm|p10[246]|cmp\d+',
+  caseSensitive: false,
+);
+final RegExp _cpuRiskyInputRe = RegExp(
+  r'魔改|modt|qtj\d|ql[0-9a-z]{2}|工程样片|es版|qs版|es不显|笔记本|移动版|laptop|mobile',
+  caseSensitive: false,
+);
+final RegExp _rawExplicitVramRe = RegExp(
+  r'(?<![0-9])(2|3|4|6|8|10|12|16|20|24|32)\s*(?:gb|g)(?![a-z0-9])',
+  caseSensitive: false,
+);
+final RegExp _rawExplicitDdrRe = RegExp(
+  r'(?<![a-z0-9])(?:ddr|d)([345])(?![a-z0-9])',
+  caseSensitive: false,
+);
+final RegExp _specDdrRe = RegExp(r'DDR([345])', caseSensitive: false);
+
+String? _explicitVramInRaw(String rawModel) {
+  final m = _rawExplicitVramRe.firstMatch(rawModel);
+  return m == null ? null : '${m.group(1)}gb';
+}
+
+String? _explicitDdrInRaw(String rawModel) {
+  final m = _rawExplicitDdrRe.firstMatch(rawModel);
+  return m == null ? null : 'ddr${m.group(1)}';
+}
+
+String? _specDdrCapacity(HardwareSpec spec) {
+  final label = spec.category == '主板' ? '内存支持' : '类型';
+  for (final s in spec.specs) {
+    if (s.label == label) {
+      final m = _specDdrRe.firstMatch(s.value);
+      if (m != null) return 'ddr${m.group(1)}';
+    }
+  }
+  return null;
+}
+
+bool _isCategoryMismatchBlocked({
+  required String category,
+  required String normInput,
+  required String? inputVram,
+  required String? inputDdr,
+  required String? specVram,
+  required String? specDdr,
+}) {
+  if (category == '显卡') {
+    if (_gpuRiskyInputRe.hasMatch(normInput)) return true;
+    // 输入明确标注了显存容量且与库内条目不一致（如 3050 6G / 6750 GRE 10G / 4060 Ti 16G），严禁误匹配
+    if (inputVram != null && specVram != null && inputVram != specVram) {
+      return true;
+    }
+  } else if (category == 'CPU') {
+    if (_cpuRiskyInputRe.hasMatch(normInput)) return true;
+  } else if (category == '主板' || category == '内存') {
+    // 明确写明 D4/DDR4 或 D5/DDR5 时，严禁跨代命中（防 B760M D4 错配成 B760M DDR5）
+    if (inputDdr != null && specDdr != null && inputDdr != specDdr) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /// 通用容量/频率/功率词（绝不能单独拿来做型号兜底匹配，否则会把任意 16GB/32GB/6000 乱配）
 final RegExp _genericSpecToken = RegExp(
@@ -337,6 +413,14 @@ bool _isValidBoundary(String normText, int start, int end, String category, Stri
         return false;
       }
     }
+    // 特殊处理移动版独显后缀 M（如 RTX 3070M / RX 6600M），避开 msi / mini / max / mhz
+    if (tail.startsWith('m') &&
+        (tail.length == 1 ||
+            !_isAsciiLetter(tail.codeUnitAt(1)) ||
+            tail.startsWith('mobile') ||
+            tail.startsWith('mxm'))) {
+      return false;
+    }
     return true;
   }
 
@@ -402,11 +486,15 @@ class _PreparedSpec {
     required this.spec,
     required this.normModel,
     required this.signatures,
+    this.vram,
+    this.ddr,
   });
 
   final HardwareSpec spec;
   final String normModel;
   final List<_Signature> signatures;
+  final String? vram;
+  final String? ddr;
 }
 
 /// 预计算硬件匹配索引（纯 Dart，按不可变快照建一次，复用跨页/跨轮求解）
@@ -428,6 +516,10 @@ class HardwareMatchIndex {
         spec: spec,
         normModel: normModel,
         signatures: List<_Signature>.unmodifiable(sigs),
+        vram: spec.category == '显卡' ? _vramCapacity(spec) : null,
+        ddr: (spec.category == '主板' || spec.category == '内存')
+            ? _specDdrCapacity(spec)
+            : null,
       );
       allPrepared.add(row);
       byCat.putIfAbsent(spec.category, () => <_PreparedSpec>[]).add(row);
@@ -466,8 +558,11 @@ class HardwareMatchIndex {
     final exactHit = exactMap[normInput];
     if (exactHit != null) return exactHit;
 
-    // 2) 非精确查询走快照内轻量缓存（含未命中）
-    final memoKey = '$category\u0000$normInput';
+    final inputVram = category == '显卡' ? _explicitVramInRaw(model) : null;
+    final inputDdr = (category == '主板' || category == '内存')
+        ? _explicitDdrInRaw(model)
+        : null;
+    final memoKey = '$category\u0000$normInput\u0000${inputVram ?? ''}\u0000${inputDdr ?? ''}';
     if (_memo.containsKey(memoKey)) return _memo[memoKey];
 
     final rows = _byCategory[category];
@@ -479,6 +574,16 @@ class HardwareMatchIndex {
         normInput.length >= 5 && !_genericSpecToken.hasMatch(normInput);
 
     for (final row in rows) {
+      if (_isCategoryMismatchBlocked(
+        category: category,
+        normInput: normInput,
+        inputVram: inputVram,
+        inputDdr: inputDdr,
+        specVram: row.vram,
+        specDdr: row.ddr,
+      )) {
+        continue;
+      }
       for (final sig in row.signatures) {
         if (sig.key == normInput) {
           final score = 10000 + sig.priority * 10 + sig.key.length;
@@ -584,6 +689,10 @@ HardwareSpec? matchSpecByName(
   final sharedGpus = category == '显卡' ? _sharedBaseGpuNames(lib) : null;
   final allowReverse =
       normInput.length >= 5 && !_genericSpecToken.hasMatch(normInput);
+  final inputVram = category == '显卡' ? _explicitVramInRaw(model) : null;
+  final inputDdr = (category == '主板' || category == '内存')
+      ? _explicitDdrInRaw(model)
+      : null;
 
   HardwareSpec? best;
   var bestScore = -1;
@@ -594,6 +703,19 @@ HardwareSpec? matchSpecByName(
 
     // 1) 完整型号完全一致
     if (normSpec == normInput) return spec;
+
+    if (_isCategoryMismatchBlocked(
+      category: category,
+      normInput: normInput,
+      inputVram: inputVram,
+      inputDdr: inputDdr,
+      specVram: category == '显卡' ? _vramCapacity(spec) : null,
+      specDdr: (category == '主板' || category == '内存')
+          ? _specDdrCapacity(spec)
+          : null,
+    )) {
+      continue;
+    }
 
     final sigs = _signaturesFor(spec, sharedBaseGpu: sharedGpus);
     for (final sig in sigs) {

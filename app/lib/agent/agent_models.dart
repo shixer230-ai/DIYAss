@@ -582,6 +582,63 @@ class AgentRequest {
   }
 }
 
+/// 单步选配思维链条目（需求拆解、预算分配、核心选型、平台配套、供电与取舍）
+class ReasoningStep {
+  const ReasoningStep({
+    required this.title,
+    required this.detail,
+  });
+
+  final String title;
+  final String detail;
+
+  Map<String, dynamic> toJson() => {'t': title, 'd': detail};
+
+  factory ReasoningStep.fromJson(Map<String, dynamic> json) => ReasoningStep(
+        title: asString(json['t'] ?? json['title']).trim(),
+        detail: asString(json['d'] ?? json['detail']).trim(),
+      );
+}
+
+/// 场景或具体游戏负载推理画像（来自云端 think 或本地知识库，跨轮保留以便先聊游戏再报预算）
+class WorkloadReasoning {
+  const WorkloadReasoning({
+    required this.target,
+    required this.profile,
+    this.steps = const [],
+  });
+
+  final String target;
+  final String profile;
+  final List<String> steps;
+
+  bool get isNotEmpty =>
+      target.isNotEmpty || profile.isNotEmpty || steps.isNotEmpty;
+
+  Map<String, dynamic> toJson() => {
+        if (target.isNotEmpty) 'target': target,
+        if (profile.isNotEmpty) 'profile': profile,
+        if (steps.isNotEmpty) 'steps': steps,
+      };
+
+  static WorkloadReasoning? tryParse(dynamic raw) {
+    if (raw is! Map) return null;
+    final m = Map<String, dynamic>.from(raw);
+    final target = asString(m['target']).trim();
+    final profile = asString(m['profile']).trim();
+    final rawSteps = m['steps'] ?? m['priority'];
+    final steps = <String>[];
+    if (rawSteps is List) {
+      for (final item in rawSteps.take(4)) {
+        final s = '${item ?? ''}'.trim();
+        if (s.isNotEmpty) steps.add(s);
+      }
+    }
+    if (target.isEmpty && profile.isEmpty && steps.isEmpty) return null;
+    return WorkloadReasoning(target: target, profile: profile, steps: steps);
+  }
+}
+
 /// 需求增量补丁（由 0-token 本地白名单或 LLM agent_parse 输出）
 class AgentPatch {
   const AgentPatch({
@@ -598,6 +655,7 @@ class AgentPatch {
     this.question,
     this.reply,
     this.metaPrefix,
+    this.reasoning,
     this.revertPrevious = false,
   });
 
@@ -614,6 +672,7 @@ class AgentPatch {
   final String? question;
   final String? reply;
   final MetaKind? metaPrefix; // 复合意图如「怎么这么贵，给我降 500」
+  final WorkloadReasoning? reasoning;
   final bool revertPrevious;
 
   bool get hasBuildChanges =>
@@ -958,6 +1017,7 @@ class AgentPatch {
         raw['message'] ??
         payload['r'];
     final r = normalizeQuestion(rRaw);
+    final reasoning = WorkloadReasoning.tryParse(raw['think'] ?? payload['think']);
 
     final patch = AgentPatch(
       budget: b,
@@ -973,6 +1033,7 @@ class AgentPatch {
       question: q,
       reply: r,
       metaPrefix: metaKind,
+      reasoning: reasoning,
     );
 
     // 6) 判定最终意图
@@ -984,7 +1045,11 @@ class AgentPatch {
     } else if (rawIntent == 'M') {
       intent = patch.hasBuildChanges ? DialogueIntent.build : DialogueIntent.meta;
     } else if (rawIntent == 'C') {
-      intent = patch.hasBuildChanges ? DialogueIntent.build : DialogueIntent.clarify;
+      // 缺预算澄清允许携带推断出的游戏/负载增量供下轮复用，只有同时给了新预算才直接转配单
+      final hasNewBudget = b != null || db != null;
+      intent = (hasNewBudget || (needFields.isEmpty && patch.hasBuildChanges))
+          ? DialogueIntent.build
+          : DialogueIntent.clarify;
     } else {
       // V3 旧协议兼容推断
       if (patch.hasBuildChanges) {
@@ -1287,6 +1352,7 @@ class AgentSessionState {
     this.pendingOffer,
     this.lastBuildText,
     this.lastFailureReason,
+    this.workloadReasoning,
   });
 
   static const int kMaxLocalRecentTurns = 12;
@@ -1302,6 +1368,7 @@ class AgentSessionState {
   final PendingOffer? pendingOffer;
   final String? lastBuildText;
   final String? lastFailureReason;
+  final WorkloadReasoning? workloadReasoning;
 
   /// 只发给 LLM agent_parse 的极简上下文（固定结构，保证 DeepSeek Prefix Cache 命中）
   Map<String, dynamic> minimalContext() {
@@ -1323,6 +1390,10 @@ class AgentSessionState {
     if (request.lock.isNotEmpty) ctx['lock'] = request.lock.toList();
     if (request.ban.isNotEmpty) ctx['ban'] = request.ban.toList();
     if (request.pref.isNotEmpty) ctx['pref'] = request.pref.toList();
+    if (request.sw.isNotEmpty) ctx['sw'] = request.sw.toList();
+    if (workloadReasoning != null && workloadReasoning!.target.isNotEmpty) {
+      ctx['target'] = workloadReasoning!.target;
+    }
     if (request.slotTracks.isNotEmpty) {
       ctx['tracks'] = {
         for (final e in request.slotTracks.entries)
@@ -1379,6 +1450,8 @@ class AgentSessionState {
     AgentRequest? request,
     BuildPlan? currentPlan,
     Set<String>? appliedRids,
+    WorkloadReasoning? workloadReasoning,
+    bool clearWorkloadReasoning = false,
   }) {
     final nextTurns = recentTurns ?? this.recentTurns;
     final cappedTurns = nextTurns.length > kMaxLocalRecentTurns
@@ -1399,6 +1472,9 @@ class AgentSessionState {
       lastFailureReason: clearFailureReason
           ? null
           : (lastFailureReason ?? this.lastFailureReason),
+      workloadReasoning: clearWorkloadReasoning
+          ? null
+          : (workloadReasoning ?? this.workloadReasoning),
     );
   }
 
@@ -1420,6 +1496,8 @@ class AgentSessionState {
     String? nextLastBuildText,
     String? nextFailureReason,
     bool clearFailureReason = false,
+    WorkloadReasoning? nextWorkloadReasoning,
+    bool clearWorkloadReasoning = false,
   }) {
     return AgentSessionState(
       sessionId: sessionId,
@@ -1437,6 +1515,9 @@ class AgentSessionState {
       lastFailureReason: clearFailureReason
           ? null
           : (nextFailureReason ?? lastFailureReason),
+      workloadReasoning: clearWorkloadReasoning
+          ? null
+          : (nextWorkloadReasoning ?? workloadReasoning),
     );
   }
 
@@ -1454,6 +1535,8 @@ class AgentSessionState {
           'lastBuildText': lastBuildText,
         if (lastFailureReason != null && lastFailureReason!.isNotEmpty)
           'lastFailureReason': lastFailureReason,
+        if (workloadReasoning != null && workloadReasoning!.isNotEmpty)
+          'workloadReasoning': workloadReasoning!.toJson(),
         if (includePrevious && previous != null)
           'previous': previous!.toJson(includePrevious: false),
       };
@@ -1496,6 +1579,7 @@ class AgentSessionState {
       pendingOffer: offerRaw.isEmpty ? null : PendingOffer.fromJson(offerRaw),
       lastBuildText: lastText.isEmpty ? null : lastText,
       lastFailureReason: lastFail.isEmpty ? null : lastFail,
+      workloadReasoning: WorkloadReasoning.tryParse(json['workloadReasoning']),
       previous: prevRaw.isEmpty
           ? null
           : AgentSessionState.fromJson(

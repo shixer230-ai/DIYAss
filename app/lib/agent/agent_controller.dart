@@ -1,17 +1,24 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import '../ai/build_agent.dart' show AgentUpgradeRequiredException, parseAgentJson;
-import '../analysis/hardware_matcher.dart' show registerImmutableMatchIndex;
+import '../analysis/compat_check.dart' show checkCompatibility;
+import '../analysis/hardware_matcher.dart'
+    show extractSpecsFromText, registerImmutableMatchIndex;
+import '../analysis/hardware_resolver.dart';
 import '../analysis/radar_axis.dart';
 import '../cloud/auth_service.dart';
 import '../cloud/cloud_app.dart';
 import '../models/build_plan.dart';
 import '../models/hardware_spec.dart';
+import '../ocr/ocr_text.dart';
 import '../storage/market_price_store.dart';
 import '../utils/json_safe.dart';
+import 'agent_chat_models.dart' show AgentPlanSnapshot;
 import 'agent_models.dart';
 import 'build_optimizer.dart';
 import 'compat_filter.dart';
@@ -23,6 +30,7 @@ import 'rule_parser.dart';
 /// 单步透明执行轨迹类型
 enum TraceStepKind {
   parse,
+  vision,
   catalog,
   optimize,
   quotes,
@@ -43,22 +51,50 @@ class AgentTraceStep {
   final String detail;
 }
 
-/// 方案解释文案（本地模板 0-token 生成，或可选由 LLM 润色）
+/// 方案解释文案（本地模板 0-token 生成，或可选由 LLM 润色，含结构化硬件选配思维链）
 class PlanExplanation {
   const PlanExplanation({
     required this.why,
     required this.trade,
     required this.highlights,
     required this.fromLlm,
+    this.reasoningSteps = const [],
   });
 
   final String why;
   final String trade;
   final List<String> highlights;
   final bool fromLlm;
+  final List<ReasoningStep> reasoningSteps;
 }
 
-/// 单轮智能体执行结果（含 1~3 套差异化方案、自然对话回复、Token 用量与新会话状态）
+/// 从用户图片或粘贴文本中识别出的单件硬件配置条目
+class VisionConfigItem {
+  const VisionConfigItem({
+    required this.category,
+    this.brand = '',
+    required this.model,
+    this.price = 0,
+    this.track,
+  });
+
+  final String category;
+  final String brand;
+  final String model;
+  final double price;
+  final PriceTrack? track;
+
+  factory VisionConfigItem.fromJson(Map<String, dynamic> json) =>
+      VisionConfigItem(
+        category: asString(json['category']).trim(),
+        brand: asString(json['brand']).trim(),
+        model: asString(json['model']).trim(),
+        price: asDouble(json['price']),
+        track: parsePriceTrack(asString(json['track'])),
+      );
+}
+
+/// 单轮智能体执行结果（含 1~3 套差异化方案、识别生成的配置单、自然对话回复、Token 用量与新会话状态）
 class AgentTurnResult {
   const AgentTurnResult({
     required this.session,
@@ -67,6 +103,8 @@ class AgentTurnResult {
     required this.traces,
     required this.usage,
     required this.evaluatedCount,
+    this.importedSnapshots = const [],
+    this.reasoningSteps = const [],
     this.chatReply,
     this.clarification,
     this.shortfallHint,
@@ -74,15 +112,17 @@ class AgentTurnResult {
 
   final AgentSessionState session;
   final List<RankedPlan> plans;
+  final List<AgentPlanSnapshot> importedSnapshots;
   final PlanExplanation? explanation;
   final List<AgentTraceStep> traces;
+  final List<ReasoningStep> reasoningSteps;
   final TokenUsageRecord usage;
   final int evaluatedCount;
   final String? chatReply;
   final String? clarification;
   final String? shortfallHint;
 
-  bool get hasPlans => plans.isNotEmpty;
+  bool get hasPlans => plans.isNotEmpty || importedSnapshots.isNotEmpty;
 }
 
 /// 云端 mode:'quotes' 返回的批量多轨报价、内存代际指数与全品类分组大盘指数
@@ -135,8 +175,28 @@ abstract class AgentCloudGateway {
   });
 }
 
+/// 可选多模态图片分析通道（独立接口，保持既有 AgentCloudGateway 测试桩兼容）
+abstract class VisionAnalysisGateway {
+  Future<
+      ({
+        String content,
+        bool isConfig,
+        List<VisionConfigItem> items,
+        TokenUsageRecord usage,
+        bool visionUsed,
+      })> analyzeImages({
+    required List<String> imageDataUrls,
+    required String prompt,
+    required Map<String, dynamic> context,
+    required String sessionId,
+    String ocrText = '',
+    List<Map<String, dynamic>> detectedParts = const [],
+  });
+}
+
 /// 生产环境网关：统一走单云函数 aiChat 的低 Token 多 mode 通道
-class CloudAgentGateway implements AgentCloudGateway, PriceFeedbackGateway {
+class CloudAgentGateway
+    implements AgentCloudGateway, PriceFeedbackGateway, VisionAnalysisGateway {
   const CloudAgentGateway();
 
   @override
@@ -288,6 +348,72 @@ class CloudAgentGateway implements AgentCloudGateway, PriceFeedbackGateway {
     }
   }
 
+  @override
+  Future<
+      ({
+        String content,
+        bool isConfig,
+        List<VisionConfigItem> items,
+        TokenUsageRecord usage,
+        bool visionUsed,
+      })> analyzeImages({
+    required List<String> imageDataUrls,
+    required String prompt,
+    required Map<String, dynamic> context,
+    required String sessionId,
+    String ocrText = '',
+    List<Map<String, dynamic>> detectedParts = const [],
+  }) async {
+    if (!CloudApp.isReady) {
+      throw Exception('云端服务暂时不可用，请稍后重试');
+    }
+    if (!AuthService.instance.isLoggedIn) {
+      throw Exception('需要登录后才能使用图片分析功能');
+    }
+    final res = await CloudApp.app.callFunction(
+      name: 'aiChat',
+      data: {
+        'v': 1,
+        'mode': 'agent_vision',
+        'sessionId': sessionId,
+        'data': {
+          'images': imageDataUrls,
+          'prompt': prompt,
+          'c': context,
+          if (ocrText.isNotEmpty) 'ocrText': ocrText,
+          if (detectedParts.isNotEmpty) 'detectedParts': detectedParts,
+        },
+      },
+    );
+    final map = _extractMap(res);
+    if (_agentVersion(map) < 8) {
+      throw Exception('图片分析服务正在升级，稍后再试');
+    }
+    final content = asString(map['content']).trim();
+    final items = <VisionConfigItem>[
+      for (final raw in asList(map['items']))
+        if (raw is Map)
+          VisionConfigItem.fromJson(Map<String, dynamic>.from(raw)),
+    ].where((it) => it.category.isNotEmpty && it.model.isNotEmpty).toList();
+    final isConfig = (map['isConfig'] == true || items.length >= 2) &&
+        items.isNotEmpty;
+    if (content.isEmpty && items.isEmpty) {
+      throw Exception('AI 暂未返回图片分析结果，请重试');
+    }
+    final usageMap = map['usage'] is Map
+        ? Map<String, dynamic>.from(map['usage'] as Map)
+        : null;
+    return (
+      content: content.isNotEmpty
+          ? content
+          : '已按图片内容整理出配置单，可查看兼容性与六维评分并继续微调',
+      isConfig: isConfig,
+      items: items,
+      usage: TokenUsageRecord.fromApiJson(usageMap),
+      visionUsed: map['visionUsed'] != false,
+    );
+  }
+
   int _agentVersion(Map<String, dynamic> map) =>
       map['agentVersion'] is num ? (map['agentVersion'] as num).toInt() : 0;
 
@@ -395,8 +521,8 @@ class AgentController {
 
   static const int kMaxLlmCalls = 2;
   static const int kMaxTotalTokens = 3000;
-  static const int kExplainPrefixBudget = 210;
-  static const int kExplainOutputBudget = 192;
+  static const int kExplainPrefixBudget = 320;
+  static const int kExplainOutputBudget = 440;
 
   static int _estimateTokensUpper(String text) =>
       (text.length * 1.25).ceil() + 16;
@@ -638,6 +764,7 @@ class AgentController {
       required String reply,
       bool isClarification = false,
       String? failureReason,
+      List<ReasoningStep> reasoningSteps = const [],
     }) {
       final cleaned = _cleanCopy(reply);
       var s = nextSession.appendTurn('a', cleaned);
@@ -649,6 +776,7 @@ class AgentController {
         plans: const [],
         explanation: null,
         traces: traces,
+        reasoningSteps: reasoningSteps,
         usage: usage,
         evaluatedCount: 0,
         chatReply: isClarification ? null : cleaned,
@@ -834,6 +962,20 @@ class AgentController {
       );
     }
 
+    // ===== 6.5 优先级 6.5：用户直接发来一套配置清单文本 → 0-Token 生成交互式配置单与兼容/雷达评估 =====
+    final pastedRes = _tryHandlePastedConfigText(
+      input: input,
+      evidence: evidence,
+      session: memSession,
+      rid: rid,
+      traces: traces,
+      usage: usage,
+      emit: emit,
+    );
+    if (pastedRes != null) {
+      return pastedRes;
+    }
+
     // ===== 7. 优先级 7：单次云端联合意图解析（携带超轻滑动记忆，兼容 V4 与 V3）=====
     final cloudCtx = memSession.buildCloudContext(includeHistory: true);
     ({String content, TokenUsageRecord usage}) parsed;
@@ -845,7 +987,7 @@ class AgentController {
       );
     } catch (e) {
       // 若云端暂不可用或额度耗尽但本地已提取到可靠预算证据，直接用本地规则继续配单不中断体验
-      final salvaged = _patchFromLocalEvidence(evidence);
+      final salvaged = _patchFromLocalEvidence(evidence, rawText: input);
       if (salvaged != null) {
         final quotaExhausted = e.toString().contains('额度已用完');
         emit(
@@ -957,7 +1099,11 @@ class AgentController {
 
       case DialogueIntent.clarify:
         // 防重复提问：如果云端（如旧版 V3）问了预算但本地已有预算证据，直接接管配单
-        final localPatchFallback = _patchFromLocalEvidence(evidence);
+        final localPatchFallback = _patchFromLocalEvidence(
+          evidence,
+          rawText: input,
+          extraReasoning: report.patch.reasoning,
+        );
         if (localPatchFallback != null) {
           emit(TraceStepKind.parse, '理解装机需求', '已从你的描述提取预算与条件');
           return _executeBuild(
@@ -971,25 +1117,60 @@ class AgentController {
             onTrace: onTrace,
           );
         }
-        if (report.needFields.contains('b') && memSession.request.budget == null) {
-          return finishReply(
-            nextSession: memSession.withMemory(phase: DialoguePhase.collecting),
-            reply: '大致预算是多少？直接说个数字就行，比如 200 捡垃圾、4500 打网游或 6000 玩 3A',
-            isClarification: true,
+
+        // 先把已推断出的游戏/负载条件与思维链写进会话记忆，下轮用户直接报预算数字就能承接
+        var clarifySession = memSession.withMemory(phase: DialoguePhase.collecting);
+        final workloadOnlyPatch = AgentPatch(
+          weights: report.patch.weights,
+          goal: report.patch.goal,
+          setFields: report.patch.setFields,
+          addSets: report.patch.addSets,
+          delSets: report.patch.delSets,
+          trackOverrides: report.patch.trackOverrides,
+          reasoning: report.patch.reasoning,
+        );
+        if (workloadOnlyPatch.hasBuildChanges) {
+          clarifySession = clarifySession.withMemory(
+            request: mergeAndValidatePatch(
+              clarifySession.request,
+              workloadOnlyPatch,
+            ).copyWith(clearQuestion: true),
           );
         }
+        final clarifyWorkload = report.patch.reasoning ??
+            _inferLocalWorkloadReasoning(input, clarifySession.request);
+        if (clarifyWorkload != null) {
+          clarifySession = clarifySession.withMemory(
+            workloadReasoning: clarifyWorkload,
+            lastBuildText: input,
+          );
+        }
+        final clarifySteps = _reasoningStepsFromWorkload(clarifyWorkload);
+
         final q = report.patch.question;
         if (q != null &&
             q.isNotEmpty &&
-            !_questionAsksKnownField(q, memSession)) {
+            !_questionAsksKnownField(q, clarifySession)) {
           return finishReply(
-            nextSession: memSession.withMemory(phase: DialoguePhase.collecting),
+            nextSession: clarifySession,
             reply: q,
             isClarification: true,
+            reasoningSteps: clarifySteps,
+          );
+        }
+        if (report.needFields.contains('b') && clarifySession.request.budget == null) {
+          final askText = clarifyWorkload != null && clarifyWorkload.target.isNotEmpty
+              ? '${clarifyWorkload.target}${clarifyWorkload.profile.isNotEmpty ? '：${clarifyWorkload.profile}' : ''}，你大致预算是多少？直接说个数字就行'
+              : '大致预算是多少？直接说个数字就行，比如 200 捡垃圾、4500 打网游或 6000 玩 3A';
+          return finishReply(
+            nextSession: clarifySession,
+            reply: askText,
+            isClarification: true,
+            reasoningSteps: clarifySteps,
           );
         }
         return _recoverFromFailure(
-          session: memSession,
+          session: clarifySession,
           evidence: evidence,
           reason: 'empty_clarify',
           rid: rid,
@@ -1019,6 +1200,7 @@ class AgentController {
             trackOverrides: finalPatch.trackOverrides,
             reply: finalPatch.reply,
             metaPrefix: finalPatch.metaPrefix,
+            reasoning: finalPatch.reasoning,
           );
         }
         emit(TraceStepKind.parse, '理解装机需求', '已结合当前上下文整理需求细节');
@@ -1087,10 +1269,17 @@ class AgentController {
         trackOverrides: effectivePatch.trackOverrides,
         reply: effectivePatch.reply,
         metaPrefix: effectivePatch.metaPrefix,
+        reasoning: effectivePatch.reasoning,
       );
     }
 
     final req = mergeAndValidatePatch(session.request, effectivePatch);
+    final inferredLocalWorkload =
+        _inferLocalWorkloadReasoning(session.lastBuildText ?? '', req);
+    final WorkloadReasoning? activeWorkload = effectivePatch.reasoning ??
+        (effectivePatch.weights != null || effectivePatch.goal != null
+            ? (inferredLocalWorkload ?? session.workloadReasoning)
+            : (session.workloadReasoning ?? inferredLocalWorkload));
     if (req.needsClarification) {
       final qText = _cleanCopy(req.question ?? '请补充目标预算（元）');
       return AgentTurnResult(
@@ -1100,6 +1289,7 @@ class AgentController {
               nextRequest: req,
               nextPlan: session.currentPlan,
               nextPhase: DialoguePhase.collecting,
+              nextWorkloadReasoning: activeWorkload,
             )
             .appendTurn('a', qText),
         plans: const [],
@@ -1169,6 +1359,7 @@ class AgentController {
             nextPhase: DialoguePhase.negotiating,
             nextPendingOffer: decision.pendingOffer,
             nextFailureReason: 'budget_below_floor',
+            nextWorkloadReasoning: activeWorkload,
           )
           .appendTurn('a', msg);
       return AgentTurnResult(
@@ -1193,6 +1384,7 @@ class AgentController {
             nextPhase: DialoguePhase.collecting,
             clearPendingOffer: true,
             nextFailureReason: 'hard_impossible',
+            nextWorkloadReasoning: activeWorkload,
           )
           .appendTurn('a', msg);
       return AgentTurnResult(
@@ -1409,6 +1601,7 @@ class AgentController {
               nextPlan: session.currentPlan,
               nextPhase: DialoguePhase.collecting,
               nextFailureReason: 'optimizer_empty',
+              nextWorkloadReasoning: activeWorkload,
             )
             .appendTurn('a', msg),
         plans: const [],
@@ -1420,17 +1613,29 @@ class AgentController {
       );
     }
 
-    // ===== D. 生成自然说明（0-Token 模板 + 可选 LLM 解说）=====
+    // ===== D. 生成自然说明与硬件选配思维链（0-Token 基于实选方案拼装 + 可选 LLM 深度润色）=====
     final primary = finalOutput.selected.first;
+    final localChain = _buildHardwareReasoningChain(
+      plans: finalOutput.selected,
+      req: searchReq,
+      workload: activeWorkload,
+      upsellHint: decision.upsellHint,
+    );
     var explanation = _localExplanation(
       finalOutput.selected,
       searchReq,
       leadNote: effectiveLeadNote,
       upsellHint: decision.upsellHint,
+      workload: activeWorkload,
+      reasoningSteps: localChain,
     );
 
     if (enableAiExplain && usage.llmCalls < kMaxLlmCalls) {
-      final facts = _buildExplainFacts(finalOutput.selected, searchReq);
+      final facts = _buildExplainFacts(
+        finalOutput.selected,
+        searchReq,
+        workload: activeWorkload,
+      );
       final estExplainInput =
           kExplainPrefixBudget + _estimateTokensUpper(facts.toString());
       final withinTokenBudget =
@@ -1447,17 +1652,20 @@ class AgentController {
           if (j != null) {
             final why = _cleanCopy(asString(j['why']));
             final trade = _cleanCopy(asString(j['trade']));
-            if (why.isNotEmpty) {
+            final parsedChain = _parseExplainChain(j['chain']);
+            if (why.isNotEmpty || parsedChain.isNotEmpty) {
               explanation = PlanExplanation(
-                why: why,
+                why: why.isNotEmpty ? why : explanation.why,
                 trade: trade.isNotEmpty ? trade : explanation.trade,
                 highlights: explanation.highlights,
                 fromLlm: true,
+                reasoningSteps:
+                    parsedChain.length >= 2 ? parsedChain : localChain,
               );
               emit(
                 TraceStepKind.explain,
-                '整理方案说明',
-                '已生成搭配理由与取舍建议',
+                '整理选配思维链',
+                '已结合具体用途梳理各配件选型理由与取舍',
               );
             }
           }
@@ -1479,6 +1687,7 @@ class AgentController {
           nextPhase: DialoguePhase.showingPlan,
           clearPendingOffer: true,
           clearFailureReason: true,
+          nextWorkloadReasoning: activeWorkload,
         )
         .appendTurn('a', '已生成 ¥${primary.midTotalYuan.round()} 方案：${primary.cpu.model}');
 
@@ -1487,6 +1696,7 @@ class AgentController {
       plans: finalOutput.selected,
       explanation: explanation,
       traces: traces,
+      reasoningSteps: explanation.reasoningSteps,
       usage: usage,
       evaluatedCount: totalEvaluated,
     );
@@ -1652,7 +1862,11 @@ class AgentController {
     );
   }
 
-  AgentPatch? _patchFromLocalEvidence(LocalEvidence ev) {
+  AgentPatch? _patchFromLocalEvidence(
+    LocalEvidence ev, {
+    String rawText = '',
+    WorkloadReasoning? extraReasoning,
+  }) {
     if (ev.budget == null) return null;
     final addPref = <String>[if (ev.salvage) 'salvage'];
     final addBan = <String>[
@@ -1663,15 +1877,30 @@ class AgentController {
     final setFields = <String, dynamic>{
       if (ev.cpuModel != null) 'cpuModel': ev.cpuModel!,
     };
+    final inferred = _inferLocalWorkloadPreset(rawText);
+    final addSw = <String>[if (inferred != null) inferred.swName];
+    if (inferred != null && ev.budget! >= 2800) {
+      if (inferred.minRamGb != null && !setFields.containsKey('ram')) {
+        setFields['ram'] = inferred.minRamGb!;
+      }
+      if (inferred.minSsdGb != null &&
+          ev.budget! >= 4000 &&
+          !setFields.containsKey('ssd')) {
+        setFields['ssd'] = inferred.minSsdGb!;
+      }
+    }
     return AgentPatch(
       budget: ev.budget,
+      weights: inferred?.weights,
       goal: (ev.bootGoal || (ev.salvage && ev.budget! < 450)) ? 'boot' : null,
       setFields: setFields,
       addSets: {
         if (addPref.isNotEmpty) 'pref': addPref,
         if (addBan.isNotEmpty) 'ban': addBan,
         if (addMust.isNotEmpty) 'must': addMust,
+        if (addSw.isNotEmpty) 'sw': addSw,
       },
+      reasoning: extraReasoning ?? inferred?.reasoning,
     );
   }
 
@@ -1732,14 +1961,27 @@ class AgentController {
       previousPartIds: prevIds,
       evaluationBudget: 80,
     );
+    final chain = out.selected.isEmpty
+        ? const <ReasoningStep>[]
+        : _buildHardwareReasoningChain(
+            plans: out.selected,
+            req: targetSession.request,
+            workload: targetSession.workloadReasoning,
+          );
     final exp = out.selected.isEmpty
         ? null
-        : _localExplanation(out.selected, targetSession.request);
+        : _localExplanation(
+            out.selected,
+            targetSession.request,
+            workload: targetSession.workloadReasoning,
+            reasoningSteps: chain,
+          );
     return AgentTurnResult(
       session: targetSession,
       plans: out.selected,
       explanation: exp,
       traces: traces,
+      reasoningSteps: chain,
       usage: usage,
       evaluatedCount: out.evaluatedCount,
       shortfallHint: out.shortfallHint,
@@ -1781,9 +2023,13 @@ class AgentController {
     AgentRequest req, {
     String? leadNote,
     String? upsellHint,
+    WorkloadReasoning? workload,
+    List<ReasoningStep> reasoningSteps = const [],
   }) {
     final primary = plans.first;
-    final useDesc = req.describeUseCase();
+    final useDesc = (workload != null && workload.target.isNotEmpty)
+        ? workload.target
+        : req.describeUseCase();
     final gpuText = primary.gpu == null ? '核显直出' : primary.gpu!.model;
     final midYuan = primary.midTotalYuan.round();
     final budgetYuan = req.budget ?? midYuan;
@@ -1840,25 +2086,395 @@ class AgentController {
       trade: _cleanCopy(tradeParts.join('，')),
       highlights: highlights,
       fromLlm: false,
+      reasoningSteps: reasoningSteps,
     );
+  }
+
+  /// 常见游戏/软件的本地 0-Token 负载画像（作为云端 think 之外的离线与快捷指令兜底）
+  ({
+    String swName,
+    Map<String, double> weights,
+    int? minRamGb,
+    int? minSsdGb,
+    WorkloadReasoning reasoning,
+  })? _inferLocalWorkloadPreset(String rawText) {
+    final s = rawText.trim();
+    if (s.isEmpty) return null;
+    if (RegExp(r'洛克王国世界|洛克王国[：:]?世界').hasMatch(s)) {
+      return (
+        swName: '洛克王国世界',
+        weights: const {'aaa': 0.75, 'gen': 0.25},
+        minRamGb: 16,
+        minSsdGb: 1000,
+        reasoning: const WorkloadReasoning(
+          target: '洛克王国：世界（虚幻 5 开放世界）',
+          profile: '侧重显卡渲染与显存，开放世界大地图同时吃内存容量和固态读写，主流 6 核以上 CPU 即可不拖后腿',
+          steps: [
+            '负载判断：虚幻 5 开放世界渲染压力集中在显卡，建议 8GB 及以上显存保高画质流畅',
+            '内存存储：大地图切换吃内存与固态加载速度，建议 16GB 起步配 NVMe 固态',
+            '处理器取舍：选高性价比主流中端 CPU 稳住帧率下限，把预算留给显卡',
+          ],
+        ),
+      );
+    }
+    if (RegExp(r'黑神话|悟空').hasMatch(s)) {
+      return (
+        swName: '黑神话悟空',
+        weights: const {'aaa': 0.85, 'gen': 0.15},
+        minRamGb: 16,
+        minSsdGb: 1000,
+        reasoning: const WorkloadReasoning(
+          target: '黑神话：悟空（虚幻 5 大型 3A）',
+          profile: '极度吃显卡算力与显存，光追和高画质下预算应尽量倾斜给独显',
+          steps: [
+            '负载判断：虚幻 5 重度光照与阴影渲染对显卡算力最敏感',
+            '预算倾斜：优先保显卡档位与显存容量，CPU 满足不瓶颈即可',
+          ],
+        ),
+      );
+    }
+    if (RegExp(r'无限暖暖|燕云十六声|怪物猎人荒野|怪猎荒野|赛博朋克|2077|GTA|鸣潮', caseSensitive: false)
+        .hasMatch(s)) {
+      final m = RegExp(
+        r'无限暖暖|燕云十六声|怪物猎人荒野|怪猎荒野|赛博朋克|2077|GTA\s*\d*|鸣潮',
+        caseSensitive: false,
+      ).firstMatch(s);
+      final name = m?.group(0) ?? '大型开放世界游戏';
+      return (
+        swName: name,
+        weights: const {'aaa': 0.80, 'gen': 0.20},
+        minRamGb: 16,
+        minSsdGb: 1000,
+        reasoning: WorkloadReasoning(
+          target: '$name（大型 3D 开放世界）',
+          profile: '主要吃显卡算力与显存容量，开放世界大场景对内存容量与 NVMe 固态读取速度要求也较高',
+          steps: const [
+            '负载判断：大型 3D 场景渲染核心瓶颈在显卡与显存',
+            '平台配套：优先保障 16GB 以上内存与 NVMe 固态，减少贴图加载卡顿',
+          ],
+        ),
+      );
+    }
+    if (RegExp(r'CS2|无畏契约|瓦罗兰特|永劫无间|三角洲|APEX|PUBG|吃鸡|网游|电竞', caseSensitive: false)
+        .hasMatch(s)) {
+      return (
+        swName: '高帧竞技网游',
+        weights: const {'es': 0.85, 'gen': 0.15},
+        minRamGb: 16,
+        minSsdGb: 500,
+        reasoning: const WorkloadReasoning(
+          target: '高帧率竞技网游',
+          profile: '更吃 CPU 单核性能与大三级缓存（如 X3D）来拉高 1% Low 帧，中端独显即可跑出高帧率',
+          steps: [
+            '负载判断：竞技网游高帧场景瓶颈常在 CPU 单核与缓存延迟',
+            '显卡取舍：不必盲目冲旗舰卡，把合适预算给到强单核处理器与双通道内存',
+          ],
+        ),
+      );
+    }
+    if (RegExp(r'剪辑|达芬奇|PR|Premiere|AE|Blender|C4D|视频创作', caseSensitive: false)
+        .hasMatch(s)) {
+      return (
+        swName: '视频剪辑与三维创作',
+        weights: const {'vid': 0.75, 'gen': 0.25},
+        minRamGb: 32,
+        minSsdGb: 1000,
+        reasoning: const WorkloadReasoning(
+          target: '视频剪辑与内容创作',
+          profile: '多核 CPU 编解码、32GB 以上内存与高速 NVMe 素材盘缺一不可，显卡负责加速特效与导出',
+          steps: [
+            '内存底线：多轨时间线与高码率素材优先保障 32GB 及以上内存',
+            '多核加速：均衡 CPU 多核与独显硬件编解码能力，兼顾预览流畅度',
+          ],
+        ),
+      );
+    }
+    if (RegExp(r'本地\s*AI|AI\s*绘图|Stable\s*Diffusion|ComfyUI|DeepSeek|炼丹|大模型',
+            caseSensitive: false)
+        .hasMatch(s)) {
+      return (
+        swName: '本地 AI 推理与绘图',
+        weights: const {'ai': 0.80, 'gen': 0.20},
+        minRamGb: 32,
+        minSsdGb: 1000,
+        reasoning: const WorkloadReasoning(
+          target: '本地 AI 推理与生成',
+          profile: '核心瓶颈在显卡显存容量与 CUDA 生态支持，显存大小直接决定能跑的模型规模',
+          steps: [
+            '显存优先：优先选择大显存显卡，NVIDIA 显卡在 CUDA 生态兼容性上更省心',
+            '内存存储：系统内存建议 32GB 起步，留足大模型权重文件存储空间',
+          ],
+        ),
+      );
+    }
+    return null;
+  }
+
+  WorkloadReasoning? _inferLocalWorkloadReasoning(
+    String rawText,
+    AgentRequest req,
+  ) {
+    final fromText = _inferLocalWorkloadPreset(rawText);
+    if (fromText != null) return fromText.reasoning;
+    for (final sw in req.sw) {
+      final fromSw = _inferLocalWorkloadPreset(sw);
+      if (fromSw != null) return fromSw.reasoning;
+    }
+    if (req.isBootGoal) {
+      return const WorkloadReasoning(
+        target: '低预算亮机与日常基础使用',
+        profile: '以能稳定点亮、通过兼容校验并严格卡在预算线内为第一目标，优先保基础平台可用性',
+      );
+    }
+    if (req.isOfficeIgpu) {
+      return const WorkloadReasoning(
+        target: '静音核显办公家用',
+        profile: '省去独显开销与发热噪音，把预算集中在带核显处理器、多任务内存与高速固态',
+      );
+    }
+    return null;
+  }
+
+  List<ReasoningStep> _reasoningStepsFromWorkload(WorkloadReasoning? workload) {
+    if (workload == null || !workload.isNotEmpty) return const [];
+    final out = <ReasoningStep>[];
+    if (workload.target.isNotEmpty || workload.profile.isNotEmpty) {
+      final detail = workload.target.isNotEmpty && workload.profile.isNotEmpty
+          ? '${workload.target}，${workload.profile}'
+          : (workload.profile.isNotEmpty ? workload.profile : workload.target);
+      out.add(ReasoningStep(title: '需求拆解', detail: _cleanCopy(detail)));
+    }
+    for (final raw in workload.steps.take(3)) {
+      final idx = raw.indexOf('：');
+      if (idx > 0 && idx <= 8) {
+        out.add(
+          ReasoningStep(
+            title: _cleanCopy(raw.substring(0, idx)),
+            detail: _cleanCopy(raw.substring(idx + 1)),
+          ),
+        );
+      } else {
+        out.add(ReasoningStep(title: '选配思路', detail: _cleanCopy(raw)));
+      }
+    }
+    return out;
+  }
+
+  /// 基于真实选定方案与场景需求，生成 0 幻觉的 5 步硬件选配思维链
+  List<ReasoningStep> _buildHardwareReasoningChain({
+    required List<RankedPlan> plans,
+    required AgentRequest req,
+    WorkloadReasoning? workload,
+    String? upsellHint,
+  }) {
+    final p = plans.first;
+    final steps = <ReasoningStep>[];
+
+    // 1) 需求拆解：优先使用云端 think 或本地游戏/软件画像
+    final targetLabel = (workload != null && workload.target.isNotEmpty)
+        ? workload.target
+        : (req.sw.isNotEmpty ? req.sw.first : req.describeUseCase());
+    final resTag = req.res != null ? '${req.res == 2160 ? '4K' : req.res == 1440 ? '2K' : '1080P'} ' : '';
+    final profileText = (workload != null && workload.profile.isNotEmpty)
+        ? workload.profile
+        : _defaultProfileFor(req);
+    steps.add(
+      ReasoningStep(
+        title: '需求拆解',
+        detail: _cleanCopy('目标为「$resTag$targetLabel」，$profileText'),
+      ),
+    );
+
+    // 2) 预算切分：全部基于本次真实价格数字计算
+    final midYuan = p.midTotalYuan.round();
+    final budgetYuan = req.budget ?? midYuan;
+    final cpuYuan = p.plan['cpu']?.price.round() ?? 0;
+    final gpuYuan = p.plan['gpu']?.price.round() ?? 0;
+    final coreYuan = cpuYuan + gpuYuan;
+    final corePct = midYuan > 0 ? ((coreYuan * 100) / midYuan).round().clamp(1, 99) : 0;
+    if (p.gpu != null) {
+      final remain = budgetYuan - midYuan;
+      final remNote = remain >= 150 ? '，预留约 ¥$remain 应对行情波动' : '';
+      steps.add(
+        ReasoningStep(
+          title: '预算分配',
+          detail: _cleanCopy(
+            '预算 ¥$budgetYuan 实算 ¥$midYuan，核心算力占 $corePct%（显卡 ¥$gpuYuan + 处理器 ¥$cpuYuan），其余分配给平台、内存与供电$remNote',
+          ),
+        ),
+      );
+    } else {
+      steps.add(
+        ReasoningStep(
+          title: '预算分配',
+          detail: _cleanCopy(
+            '预算 ¥$budgetYuan 实算 ¥$midYuan，采用核显方案省下独显开销，重点保证处理器（¥$cpuYuan）、内存与固态体验',
+          ),
+        ),
+      );
+    }
+
+    // 3) 显卡与处理器选型理由
+    final cpuAxes = {
+      for (final a in p.radar.perfAxes) a.label: a,
+      for (final a in p.radar.capAxes) a.label: a,
+    };
+    final aaaPct = cpuAxes['3A 游戏']?.available == true
+        ? (cpuAxes['3A 游戏']!.score * 100).round()
+        : null;
+    final esPct = cpuAxes['网游']?.available == true
+        ? (cpuAxes['网游']!.score * 100).round()
+        : null;
+    final aiPct = cpuAxes['AI 创作']?.available == true
+        ? (cpuAxes['AI 创作']!.score * 100).round()
+        : null;
+
+    if (p.gpu != null) {
+      final vramText = p.gpu!.vramGb != null ? '${p.gpu!.vramGb}GB 显存' : '';
+      final gpuMetric = (req.weights['ai'] ?? 0) >= 0.4 && aiPct != null
+          ? '，AI 维度达 $aiPct%'
+          : (req.weights['es'] ?? 0) >= 0.5 && esPct != null
+              ? '，网游维度达 $esPct%'
+              : aaaPct != null
+                  ? '，3A 维度达 $aaaPct%'
+                  : '';
+      final cpuTrait = p.cpu.model.toUpperCase().contains('X3D')
+          ? '大缓存强化高帧与低延迟'
+          : (req.heavyMultiLoad ? '多核能力兼顾创作与多任务' : '单多核均衡不给显卡拖后腿');
+      steps.add(
+        ReasoningStep(
+          title: '核心选型',
+          detail: _cleanCopy(
+            '显卡选 ${p.gpu!.model}${vramText.isNotEmpty ? '（$vramText）' : ''}$gpuMetric，处理器配 ${p.cpu.model}（$cpuTrait）',
+          ),
+        ),
+      );
+    } else {
+      steps.add(
+        ReasoningStep(
+          title: '核心选型',
+          detail: _cleanCopy(
+            '处理器选带核显的 ${p.cpu.model}，免独显直出降低整机功耗与噪音',
+          ),
+        ),
+      );
+    }
+
+    // 4) 平台、内存与存储搭配
+    final ramGb = p.ram.ramGb ?? 16;
+    final ramDdr = p.ram.ddr ?? '';
+    final ssdGb = p.storage.ssdGb ?? 500;
+    final ssdLabel = ssdGb >= 1000
+        ? '${(ssdGb / 1000).toStringAsFixed(ssdGb % 1000 == 0 ? 0 : 1)}TB'
+        : '${ssdGb}GB';
+    final coolerName = p.cooler.preset.model;
+    final mbSocket = p.motherboard.socket ?? '';
+    steps.add(
+      ReasoningStep(
+        title: '平台与存储',
+        detail: _cleanCopy(
+          '${p.motherboard.model}${mbSocket.isNotEmpty ? '（$mbSocket）' : ''} 配 ${ramGb}GB $ramDdr 内存与 $ssdLabel 固态，$coolerName 压制散热，插槽与内存代别校验通过',
+        ),
+      ),
+    );
+
+    // 5) 供电余量与方案取舍
+    final sysW = p.radar.watts?.round();
+    final psuW = p.psu.psuWatts;
+    final pwrText = (sysW != null && psuW != null)
+        ? '整机估算约 ${sysW}W，配 ${psuW}W 电源留足峰值余量'
+        : '已配 ${p.psu.model} 保障供电稳定';
+    final tradeBits = <String>[pwrText];
+    if (plans.length > 1) {
+      final alt = plans[1];
+      final diff = ((p.midTotalFen - alt.midTotalFen) / 100).round();
+      if (diff > 50) {
+        tradeBits.add('想更省钱可切「${alt.label}」省约 ¥$diff');
+      } else if (diff < -50) {
+        tradeBits.add('追求更强性能可切「${alt.label}」加约 ¥${-diff}');
+      } else {
+        tradeBits.add('顶部可切换「${alt.label}」对比侧重');
+      }
+    } else if (upsellHint != null && upsellHint.isNotEmpty) {
+      tradeBits.add(upsellHint);
+    }
+    steps.add(
+      ReasoningStep(
+        title: '供电与取舍',
+        detail: _cleanCopy(tradeBits.join('，')),
+      ),
+    );
+
+    return steps;
+  }
+
+  String _defaultProfileFor(AgentRequest req) {
+    if (req.isBootGoal) return '以能稳定亮机并卡紧预算为首要目标';
+    if (req.isOfficeIgpu) return '优先静音低功耗与日常多任务流畅，不必把预算花在独显';
+    final top = req.weights.entries.reduce((a, b) => a.value >= b.value ? a : b).key;
+    switch (top) {
+      case 'aaa':
+        return '游戏画质渲染最吃显卡算力与显存，先保独显档位再配不瓶颈的处理器';
+      case 'es':
+        return '竞技网游高帧率更看重 CPU 单核与缓存延迟，配合中端独显更稳帧';
+      case 'vid':
+        return '视频创作同时看重多核处理器、大容量内存与高速固态';
+      case 'ai':
+        return '本地 AI 计算优先看显卡显存容量与加速生态支持';
+      default:
+        return '兼顾单多核、独显与内存存储均衡，避免出现明显短板';
+    }
+  }
+
+  List<ReasoningStep> _parseExplainChain(dynamic raw) {
+    if (raw is! List) return const [];
+    final out = <ReasoningStep>[];
+    for (final item in raw.take(5)) {
+      if (item is! Map) continue;
+      final m = Map<String, dynamic>.from(item);
+      final t = _cleanCopy(asString(m['t'] ?? m['title']));
+      final d = _cleanCopy(asString(m['d'] ?? m['detail']));
+      if (t.isNotEmpty && d.isNotEmpty) {
+        out.add(ReasoningStep(title: t, detail: d));
+      }
+    }
+    return out;
   }
 
   Map<String, dynamic> _buildExplainFacts(
     List<RankedPlan> plans,
-    AgentRequest req,
-  ) {
+    AgentRequest req, {
+    WorkloadReasoning? workload,
+  }) {
     final p = plans.first;
     final s = [
       for (final a in p.radar.capAxes)
         a.available ? double.parse((a.score * 100).toStringAsFixed(1)) : 0,
     ];
     final facts = <String>[p.focus.headline];
+    if (p.radar.watts != null) {
+      facts.add('估算整机${p.radar.watts!.round()}W');
+    }
     if (plans.length > 1) {
       final diff = ((p.midTotalFen - plans[1].midTotalFen) / 100).round();
       if (diff > 0) facts.add('备选省$diff元');
     }
     return {
       'u': req.describeUseCase(),
+      if (workload != null && workload.target.isNotEmpty) 'target': workload.target,
+      if (workload != null && workload.profile.isNotEmpty)
+        'profile': workload.profile,
+      if (req.budget != null) 'budget': req.budget,
+      'parts': {
+        'cpu': '${p.cpu.model} ¥${p.plan['cpu']?.price.round() ?? 0}',
+        'gpu': p.gpu == null
+            ? '核显'
+            : '${p.gpu!.model} ¥${p.plan['gpu']?.price.round() ?? 0}',
+        'mb': p.motherboard.model,
+        'ram': '${p.ram.ramGb ?? 16}GB ${p.ram.ddr ?? ''}'.trim(),
+        'ssd': p.storage.model,
+        'psu': '${p.psu.psuWatts ?? 0}W ${p.psu.model}'.trim(),
+      },
       'a': [
         p.cpu.model,
         p.gpu?.model ?? '核显',
@@ -1907,6 +2523,631 @@ class AgentController {
     addSlot('motherboard', index.motherboards, 0.75, 3);
     addSlot('ram', index.rams, 0.75, 3);
     return out;
+  }
+
+  /// 聊天图片上传分析：读取并校验图片 → 本地快速 OCR 匹配硬件库实时参考价 → 云端多模态视觉分析 → 写入多轮上下文记忆
+  Future<AgentTurnResult> handleImageMessage({
+    required List<String> imagePaths,
+    required String text,
+    required AgentSessionState session,
+    String? turnId,
+    void Function(AgentTraceStep step)? onTrace,
+    Future<String> Function(String path)? ocrExtractor,
+  }) async {
+    final traces = <AgentTraceStep>[];
+    void emit(TraceStepKind kind, String title, String detail) {
+      final step = AgentTraceStep(kind: kind, title: title, detail: detail);
+      traces.add(step);
+      onTrace?.call(step);
+    }
+
+    final cleanPaths = imagePaths
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .take(3)
+        .toList();
+    if (cleanPaths.isEmpty) {
+      return handleMessage(
+        text: text,
+        session: session,
+        turnId: turnId,
+        onTrace: onTrace,
+      );
+    }
+
+    final rid = (turnId != null && turnId.trim().isNotEmpty)
+        ? turnId.trim()
+        : _newRid();
+    if (turnId != null && session.appliedRids.contains(rid)) {
+      return AgentTurnResult(
+        session: session,
+        plans: const [],
+        explanation: null,
+        traces: const [],
+        usage: const TokenUsageRecord(),
+        evaluatedCount: 0,
+        chatReply: '这张图片我已经分析过了',
+      );
+    }
+
+    if (_gateway is! VisionAnalysisGateway) {
+      throw Exception('当前环境暂不支持图片分析');
+    }
+
+    emit(
+      TraceStepKind.vision,
+      '准备图片内容',
+      '正在读取 ${cleanPaths.length} 张图片并核对本地硬件库',
+    );
+
+    final dataUrls = <String>[];
+    final ocrBuffer = StringBuffer();
+    final effectiveOcr = ocrExtractor ?? ocrImagePath;
+    var totalRawBytes = 0;
+
+    for (var i = 0; i < cleanPaths.length; i++) {
+      final path = cleanPaths[i];
+      final file = File(path);
+      if (!await file.exists()) {
+        throw Exception('所选图片已失效，请重新选择');
+      }
+      final bytes = await file.readAsBytes();
+      final mime = _detectImageMime(bytes);
+      if (mime == null) {
+        throw Exception('仅支持 JPEG、PNG 或 WebP 格式图片');
+      }
+      if (bytes.length > 700 * 1024) {
+        throw Exception('单张图片体积过大，请换一张清晰度适中的图片');
+      }
+      totalRawBytes += bytes.length;
+      if (totalRawBytes > 1750 * 1024) {
+        throw Exception('多张图片总大小超出限制，请减少数量或换小一点的图片');
+      }
+      dataUrls.add('data:image/$mime;base64,${base64Encode(bytes)}');
+
+      // 静默尝试本地中文 OCR 提取型号文字，用于补充本地实时行情与纯文本降级
+      try {
+        final piece = (await effectiveOcr(path)).trim();
+        if (piece.isNotEmpty) {
+          if (ocrBuffer.isNotEmpty) ocrBuffer.write('\n---\n');
+          ocrBuffer.write(piece);
+        }
+      } catch (_) {}
+    }
+
+    final ocrText = ocrBuffer.toString().trim();
+    final detectedParts = <Map<String, dynamic>>[];
+    final ocrMatchedSpecs = <HardwareSpec>[];
+    if (ocrText.isNotEmpty) {
+      try {
+        registerImmutableMatchIndex(index.library, index.matchIndex);
+        final matched = extractSpecsFromText(ocrText, index.library);
+        final seenIds = <String>{};
+        for (final spec in matched) {
+          if (!seenIds.add(spec.id) || detectedParts.length >= 10) continue;
+          ocrMatchedSpecs.add(spec);
+          final q = priceEngine.quoteOf(spec.id);
+          final briefSpecs = spec.specs
+              .take(3)
+              .map((s) => '${s.label}:${s.value}')
+              .join(' ');
+          detectedParts.add({
+            'category': spec.category,
+            'brand': spec.brand,
+            'model': spec.model,
+            if (q.isKnown) 'marketYuan': q.midYuan.round(),
+            if (q.isKnown) 'track': q.track.label,
+            if (q.isKnown) 'freshness': q.freshnessLabel,
+            if (briefSpecs.isNotEmpty) 'specBrief': briefSpecs,
+          });
+        }
+      } catch (_) {}
+    }
+
+    final prompt = text.trim().isNotEmpty
+        ? text.trim()
+        : (cleanPaths.length > 1
+            ? '帮我分析这 ${cleanPaths.length} 张图里的电脑硬件或配置信息'
+            : '帮我分析这张图里的电脑硬件或配置信息');
+
+    emit(
+      TraceStepKind.vision,
+      '视觉与硬件分析',
+      detectedParts.isNotEmpty
+          ? '已匹配 ${detectedParts.length} 款库内参考价，正在综合分析图片'
+          : '正在结合装机知识分析图片细节',
+    );
+
+    final visionGw = _gateway as VisionAnalysisGateway;
+    final res = await visionGw.analyzeImages(
+      imageDataUrls: dataUrls,
+      prompt: prompt,
+      context: session.buildCloudContext(includeHistory: true),
+      sessionId: session.sessionId,
+      ocrText: ocrText.length > 2000 ? ocrText.substring(0, 2000) : ocrText,
+      detectedParts: detectedParts,
+    );
+
+    final cleaned = _cleanVisionCopy(res.content);
+
+    // 若图片包含电脑配置清单（视觉返回结构化清单，或本地 OCR 命中 ≥2 个不同品类），自动生成交互式配置单卡片
+    List<VisionConfigItem> configItems = const [];
+    if (res.isConfig && res.items.isNotEmpty) {
+      configItems = res.items;
+    } else if (ocrText.isNotEmpty) {
+      final parsedOcr = parseEcommerceConfigLines(ocrText, index.library);
+      final parsedCats = {for (final p in parsedOcr) p.category};
+      if (parsedCats.length >= 2 &&
+          (parsedCats.contains('CPU') || parsedCats.contains('显卡'))) {
+        configItems = [
+          for (final p in parsedOcr)
+            VisionConfigItem(
+              category: p.category,
+              brand: p.brand,
+              model: p.model,
+              price: p.price,
+              track: _trackFromHint(p.trackHint),
+            ),
+        ];
+      } else if (ocrMatchedSpecs.isNotEmpty) {
+        final ocrCats = {for (final s in ocrMatchedSpecs) s.category};
+        if (ocrCats.length >= 2 &&
+            (ocrCats.contains('CPU') || ocrCats.contains('显卡'))) {
+          configItems = [
+            for (final s in ocrMatchedSpecs)
+              VisionConfigItem(
+                category: s.category,
+                brand: s.brand,
+                model: s.model,
+              ),
+          ];
+        }
+      }
+    }
+
+    AgentPlanSnapshot? generatedSnap;
+    if (configItems.length >= 2) {
+      generatedSnap = _buildConfigSnapshotFromItems(
+        configItems,
+        planName: '图内配置单',
+        label: '图内配置单',
+        explicitPriceLabel: '图内标价',
+      );
+      if (generatedSnap != null) {
+        emit(
+          TraceStepKind.done,
+          '生成图内配置单',
+          '已整理 ${configItems.length} 件配件并完成兼容与六维测算',
+        );
+      }
+    }
+
+    final userTurnMemo = '[图片×${cleanPaths.length}] $prompt';
+    final assistantMemo =
+        cleaned.length > 180 ? '${cleaned.substring(0, 180)}…' : cleaned;
+    var nextSession = session
+        .appendTurn('u', userTurnMemo)
+        .appendTurn('a', assistantMemo);
+    if (generatedSnap != null) {
+      final seededReq = nextSession.request.budget == null &&
+              generatedSnap.midTotalYuan > 0
+          ? nextSession.request.copyWith(budget: generatedSnap.midTotalYuan)
+          : nextSession.request;
+      nextSession = nextSession.advance(
+        rid: rid,
+        nextRequest: seededReq,
+        nextPlan: generatedSnap.plan,
+        nextPhase: DialoguePhase.showingPlan,
+        clearPendingOffer: true,
+        clearFailureReason: true,
+      );
+    }
+
+    return AgentTurnResult(
+      session: nextSession,
+      plans: const [],
+      importedSnapshots:
+          generatedSnap != null ? [generatedSnap] : const [],
+      explanation: null,
+      traces: traces,
+      usage: res.usage,
+      evaluatedCount: generatedSnap != null ? 1 : 0,
+      chatReply: cleaned,
+    );
+  }
+
+  static const Map<String, String> _kCategorySlotMap = {
+    'CPU': 'cpu',
+    '主板': 'motherboard',
+    '显卡': 'gpu',
+    '内存': 'ram',
+    '硬盘': 'storage',
+    '电源': 'psu',
+    '机箱': 'case',
+    '散热': 'cooler',
+  };
+
+  /// 把图片或文本识别出的配件条目组装为可交互的 AgentPlanSnapshot（自动对齐库内型号、补行情价、跑兼容检查与六维重点）
+  AgentPlanSnapshot? _buildConfigSnapshotFromItems(
+    List<VisionConfigItem> rawItems, {
+    required String planName,
+    required String label,
+    required String explicitPriceLabel,
+  }) {
+    final components = <String, PlanComponent>{};
+    final storages = <PlanComponent>[];
+    final partMeta = <String, AgentPartPriceMeta>{};
+    var highDeltaYuan = 0;
+    var hasRefPrice = false;
+
+    for (final raw in rawItems) {
+      final slot = _kCategorySlotMap[raw.category];
+      if (slot == null || raw.model.trim().isEmpty) continue;
+      if (slot != 'storage' && components.containsKey(slot)) continue;
+
+      final resolved = resolveHardware(
+        raw.category,
+        raw.model,
+        index.library,
+        brand: raw.brand,
+      );
+      final aligned = resolved.catalogSpec;
+      // 缺显存/缺 DDR 代别或魔改件保留原型号名，避免静默折叠掉一键确认选项
+      final keepRawName = resolved.needsConfirm || resolved.isReview;
+      final brand = (aligned != null && !keepRawName)
+          ? aligned.brand
+          : (raw.brand.isNotEmpty ? raw.brand : (resolved.gpuBrand ?? ''));
+      final model = (aligned != null && !keepRawName)
+          ? aligned.model
+          : (resolved.isReview
+              ? raw.model.trim()
+              : expandEcommerceShorthand(raw.category, raw.model));
+      final category = aligned?.category ?? raw.category;
+
+      PriceQuote? quote;
+      if (aligned != null && !keepRawName) {
+        final allowed = raw.track != null ? {raw.track!} : null;
+        final qTrack = priceEngine.quoteFor(aligned.id, allowedTracks: allowed);
+        quote = qTrack.isKnown ? qTrack : priceEngine.quoteOf(aligned.id);
+      }
+
+      double finalPrice;
+      bool isRef;
+      AgentPartPriceMeta? meta;
+
+      if (raw.price > 0) {
+        finalPrice = raw.price.roundToDouble();
+        isRef = false;
+        final track = raw.track ?? quote?.track ?? PriceTrack.newRetail;
+        meta = AgentPartPriceMeta(
+          partId: aligned?.id ?? '',
+          track: track,
+          freshnessLabel: explicitPriceLabel,
+          lowYuan: quote != null && quote.isKnown ? quote.lowYuan.round() : 0,
+          highYuan: quote != null && quote.isKnown ? quote.highYuan.round() : 0,
+          asOfMs: DateTime.now().millisecondsSinceEpoch,
+        );
+      } else if (quote != null && quote.isKnown) {
+        finalPrice = quote.midYuan.roundToDouble();
+        isRef = true;
+        hasRefPrice = true;
+        meta = AgentPartPriceMeta.fromQuote(quote);
+        highDeltaYuan +=
+            math.max(0, (quote.highYuan - quote.midYuan).round());
+      } else {
+        finalPrice = 0;
+        isRef = category != '散热';
+        if (isRef) hasRefPrice = true;
+      }
+
+      final comp = PlanComponent(
+        category: category,
+        brand: brand,
+        model: model,
+        price: finalPrice,
+        platform: '',
+        isRefPrice: isRef,
+      );
+
+      if (slot == 'storage') {
+        final storageKey =
+            storages.isEmpty ? 'storage' : 'storage:${storages.length}';
+        storages.add(comp);
+        if (meta != null) partMeta[storageKey] = meta;
+      } else {
+        components[slot] = comp;
+        if (meta != null) partMeta[slot] = meta;
+      }
+    }
+
+    if (components.length + storages.length < 2) return null;
+
+    final plan = BuildPlan(
+      name: planName,
+      components: components,
+      storages: storages,
+    );
+    final compatIssues = checkCompatibility(plan, index.library);
+    final warnings = <String>[
+      for (final issue in compatIssues.take(4)) _cleanCopy(issue.message),
+    ];
+    final gpuComp = components['gpu'];
+    if (gpuComp != null) {
+      final gpuRes = resolveHardware('显卡', gpuComp.model, index.library, brand: gpuComp.brand);
+      final gpuRisk = assessGpuReliabilityRisk(gpuComp.model, releaseYear: gpuRes.releaseYear);
+      if (gpuRisk.tier == GpuRiskTier.highMining || gpuRisk.tier == GpuRiskTier.miningRisk) {
+        warnings.add('显卡属${gpuRisk.badge}型号，${gpuRisk.warning}');
+      }
+    }
+    final hasHardConflict = compatIssues.any(
+      (i) => i.message.contains('不兼容') || i.message.contains('不够'),
+    );
+    final missingCore = !components.containsKey('cpu') ||
+        !components.containsKey('motherboard') ||
+        !components.containsKey('ram');
+
+    final radar = computeRadarSummary(plan, index.library);
+    final focus = analyzeRadarFocus(radar.capAxes);
+    final midTotal = plan.total.round();
+    final highTotal = math.max(midTotal, midTotal + highDeltaYuan);
+
+    final grade = hasHardConflict
+        ? FeasibilityGrade.f
+        : (warnings.isNotEmpty || missingCore)
+            ? FeasibilityGrade.b
+            : hasRefPrice
+                ? FeasibilityGrade.c
+                : FeasibilityGrade.a;
+
+    return AgentPlanSnapshot(
+      label: label,
+      plan: plan,
+      midTotalYuan: midTotal,
+      highTotalYuan: highTotal,
+      grade: grade,
+      focusHeadline: _cleanCopy(focus.headline),
+      warnings: warnings,
+      partMeta: partMeta,
+    );
+  }
+
+  static PriceTrack? _trackFromHint(String? hint) {
+    switch (hint) {
+      case 'tray':
+        return PriceTrack.tray;
+      case 'salvage':
+        return PriceTrack.salvage;
+      case 'used':
+        return PriceTrack.used;
+      default:
+        return null;
+    }
+  }
+
+  /// 识别用户直接粘贴/发送的配置单文本，0-Token 生成交互式配置单、兼容评估与六维雷达图
+  /// 支持电商缩写（146kf/75f/4070s）、板U套装以及未入库主板/内存/电源/硬盘
+  AgentTurnResult? _tryHandlePastedConfigText({
+    required String input,
+    required LocalEvidence evidence,
+    required AgentSessionState session,
+    required String rid,
+    required List<AgentTraceStep> traces,
+    required TokenUsageRecord usage,
+    required void Function(TraceStepKind kind, String title, String detail) emit,
+  }) {
+    if (input.length < 10) return null;
+    registerImmutableMatchIndex(index.library, index.matchIndex);
+
+    final parsedParts = parseEcommerceConfigLines(input, index.library);
+    final matched = extractSpecsFromText(input, index.library);
+
+    final parsedCats = {for (final p in parsedParts) p.category};
+    final matchedCats = {for (final s in matched) s.category};
+    final useEcommerceParser = parsedParts.length >= matched.length &&
+        parsedCats.length >= matchedCats.length &&
+        parsedParts.length >= 2;
+
+    final distinctCats = useEcommerceParser ? parsedCats : matchedCats;
+    if (distinctCats.length < 2) return null;
+
+    final looksLikeReview = RegExp(
+      r'看看这套|这套配置|帮我看|帮我评|评价|点评|行不行|坑不坑|值不值|兼容|合理|怎么样|配置单|配置清单|\n',
+    ).hasMatch(input);
+    final explicitBuildAsk = evidence.budget != null &&
+        RegExp(r'预算|帮我配|装一?台|配一?台|来一?套').hasMatch(input);
+
+    // 4 件以上不同品类必然是发来了一套配置；3 件不同品类且非预算配单指令、或 2 件核心件配点评提问也生成配置单
+    final hasCorePart =
+        distinctCats.contains('CPU') || distinctCats.contains('显卡');
+    final isPastedConfig = distinctCats.length >= 4 ||
+        (distinctCats.length >= 3 && !explicitBuildAsk && hasCorePart) ||
+        (distinctCats.length >= 2 &&
+            !explicitBuildAsk &&
+            looksLikeReview &&
+            hasCorePart);
+    if (!isPastedConfig) return null;
+
+    final items = useEcommerceParser
+        ? [
+            for (final p in parsedParts)
+              VisionConfigItem(
+                category: p.category,
+                brand: p.brand,
+                model: p.model,
+                price: p.price,
+                track: _trackFromHint(p.trackHint),
+              ),
+          ]
+        : _extractTextConfigItemsWithPrices(input, matched);
+    final snap = _buildConfigSnapshotFromItems(
+      items,
+      planName: '识别配置单',
+      label: '识别配置单',
+      explicitPriceLabel: '输入标价',
+    );
+    if (snap == null) return null;
+
+    final resolution = inspectPlanResolution(snap.plan, index.library);
+
+    emit(
+      TraceStepKind.catalog,
+      '识别配置清单',
+      '已从消息提取 ${items.length} 件硬件并核对规格与平台属性',
+    );
+    emit(
+      TraceStepKind.done,
+      '生成配置单与校验',
+      snap.warnings.isEmpty
+          ? '兼容性检查通过，已生成六维场景评估'
+          : '发现 ${snap.warnings.length} 项兼容提醒',
+    );
+
+    final buf = StringBuffer('已把你发来的配置整理成配置单');
+    if (snap.midTotalYuan > 0) {
+      buf.write('，当前合计约 ¥${snap.midTotalYuan}');
+    }
+    if (snap.warnings.isNotEmpty) {
+      buf.write('\n- 兼容提醒：${snap.warnings.join('；')}');
+    } else {
+      buf.write('\n- 兼容性检查未发现明显冲突');
+    }
+    if (resolution.hasEstimated) {
+      buf.write('\n- 部分未收录型号已按同架构参考估算，已在对应配件旁标注「估」');
+    }
+    if (resolution.hasNeedsConfirm) {
+      buf.write('\n- 有配件未写明具体规格，可在卡片内一键确认');
+    }
+    if (snap.focusHeadline.isNotEmpty &&
+        !snap.focusHeadline.contains('填写配件价格')) {
+      buf.write('\n- 性能倾向：${snap.focusHeadline}');
+    }
+    buf.write('\n可直接点「采纳方案」保存，或继续告诉我「降 500」「换显卡」「帮我优化」来微调');
+    final reply = _cleanCopy(buf.toString());
+
+    final seededReq = session.request.budget == null && snap.midTotalYuan > 0
+        ? session.request.copyWith(budget: snap.midTotalYuan)
+        : session.request;
+    final nextSession = session
+        .advance(
+          rid: rid,
+          nextRequest: seededReq,
+          nextPlan: snap.plan,
+          nextPhase: DialoguePhase.showingPlan,
+          clearPendingOffer: true,
+          clearFailureReason: true,
+        )
+        .appendTurn('a', reply);
+
+    return AgentTurnResult(
+      session: nextSession,
+      plans: const [],
+      importedSnapshots: [snap],
+      explanation: null,
+      traces: traces,
+      usage: usage,
+      evaluatedCount: 1,
+      chatReply: reply,
+    );
+  }
+
+  /// 为文本中匹配到的硬件提取紧邻行内标价（如「i5-12400F 650元」「RTX 4060 ¥2199」），避免把型号数字当价格
+  List<VisionConfigItem> _extractTextConfigItemsWithPrices(
+    String rawText,
+    List<HardwareSpec> specs,
+  ) {
+    final lines = rawText.split(RegExp(r'[\r\n,，;；]+'));
+    final items = <VisionConfigItem>[];
+    for (final spec in specs) {
+      double inlinePrice = 0;
+      PriceTrack? inlineTrack;
+      for (final line in lines) {
+        final hit = extractSpecsFromText(line, [spec]);
+        if (hit.isEmpty) continue;
+        if (line.contains('散片') && spec.category == 'CPU') {
+          inlineTrack = PriceTrack.tray;
+        } else if (line.contains('拆机') || line.contains('洋垃圾')) {
+          inlineTrack = PriceTrack.salvage;
+        } else if (line.contains('二手') || line.contains('闲鱼')) {
+          inlineTrack = PriceTrack.used;
+        }
+        // 只匹配明确带货币符号/元块，或行尾独立数字价格（避开 4060 / 32G / 650W 等规格数字）
+        final explicitMoney = RegExp(
+          r'(?:[¥￥]\s*([1-9]\d{1,5})(?:\.\d{1,2})?|([1-9]\d{1,5})(?:\.\d{1,2})?\s*(?:元|块))',
+        ).firstMatch(line);
+        final rawNum = explicitMoney?.group(1) ?? explicitMoney?.group(2);
+        if (rawNum != null) {
+          final v = double.tryParse(rawNum) ?? 0;
+          if (v >= 15 && v <= 100000) {
+            inlinePrice = v;
+            break;
+          }
+        }
+        final tailNum = RegExp(r'[\s:：]+([1-9]\d{1,4})\s*$').firstMatch(line);
+        if (tailNum != null) {
+          final v = double.tryParse(tailNum.group(1)!) ?? 0;
+          // 排除紧贴型号本身的末尾数字（如 12400 / 4060 / 650）
+          final numToken = tailNum.group(1)!;
+          if (v >= 20 &&
+              v <= 50000 &&
+              !spec.model.contains(numToken)) {
+            inlinePrice = v;
+            break;
+          }
+        }
+      }
+      items.add(
+        VisionConfigItem(
+          category: spec.category,
+          brand: spec.brand,
+          model: spec.model,
+          price: inlinePrice,
+          track: inlineTrack,
+        ),
+      );
+    }
+    return items;
+  }
+
+  static String? _detectImageMime(Uint8List bytes) {
+    if (bytes.length < 12) return null;
+    if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
+      return 'jpeg';
+    }
+    if (bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      return 'png';
+    }
+    if (bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      return 'webp';
+    }
+    return null;
+  }
+
+  String _cleanVisionCopy(String raw) {
+    final lines = raw.replaceAll('\r\n', '\n').split('\n');
+    final cleanedLines = <String>[];
+    for (final line in lines) {
+      var s = line
+          .replaceAll('**', '')
+          .replaceAll(RegExp(r'^\s*#{1,6}\s*'), '')
+          .replaceAll('\u00B7', ' ')
+          .replaceAll('\u2022', ' ')
+          .trimRight();
+      while (s.endsWith('\u3002')) {
+        s = s.substring(0, s.length - 1).trimRight();
+      }
+      cleanedLines.add(s);
+    }
+    return cleanedLines.join('\n').trim();
   }
 
   String _cleanCopy(String s) {

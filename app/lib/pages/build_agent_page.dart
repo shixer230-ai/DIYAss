@@ -1,9 +1,12 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui show ImageFilter;
 import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../agent/agent_chat_models.dart';
 import '../agent/agent_controller.dart';
@@ -11,7 +14,10 @@ import '../agent/agent_models.dart';
 import '../agent/plan_diff.dart';
 import '../agent/plan_ranker.dart';
 import '../ai/build_agent.dart' show AgentUpgradeRequiredException;
+import '../analysis/compat_check.dart';
+import '../analysis/hardware_resolver.dart';
 import '../analysis/radar_axis.dart';
+import '../analysis/value_index.dart' show findSpec;
 import '../cloud/auth_service.dart';
 import '../cloud/cloud_sync.dart';
 import '../data/hardware_library.dart';
@@ -32,6 +38,8 @@ class BuildAgentPage extends StatefulWidget {
     super.key,
     this.gateway,
     this.initialPrompt,
+    this.imagePicker,
+    this.ocrExtractor,
   });
 
   /// 测试注入模拟网关；默认走云端 aiChat
@@ -39,6 +47,13 @@ class BuildAgentPage extends StatefulWidget {
 
   /// 从首页快捷入口进入时自动提交的初始需求
   final String? initialPrompt;
+
+  /// 测试注入选图器；默认调用系统相册/相机
+  final Future<List<String>> Function(ImageSource source, int maxCount)?
+      imagePicker;
+
+  /// 测试注入 OCR 提取器；默认调用本机 ML Kit 中文识别
+  final Future<String> Function(String path)? ocrExtractor;
 
   @override
   State<BuildAgentPage> createState() => _BuildAgentPageState();
@@ -84,7 +99,10 @@ class _BuildAgentPageState extends State<BuildAgentPage>
   late AgentSessionState _session =
       AgentSessionState(sessionId: AgentController.newSessionId());
 
+  static const int _kMaxChatImages = 3;
+
   final List<AgentChatMessage> _messages = [];
+  final List<String> _pendingImages = [];
   List<AgentChatThread> _history = [];
   Set<String> _pendingDeletes = {};
   int _threadCreatedAt = DateTime.now().millisecondsSinceEpoch;
@@ -92,6 +110,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
 
   bool _loadingLib = true;
   bool _running = false;
+  bool _pickingImages = false;
   bool _saving = false;
   bool _syncingHistory = false;
   bool _enableAiExplain = false;
@@ -99,6 +118,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
   bool _moreMenuOpen = false;
   bool _historyOpen = false;
   bool _initialSubmitted = false;
+  String? _managedImageDirPath;
 
   String _thinkingStage = '正在思考回复';
   int _prevPlanIdx = 0;
@@ -149,6 +169,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
 
   @override
   void dispose() {
+    _clearPendingImages(deleteFiles: true);
     AuthService.instance.removeListener(_onAuthChanged);
     _historyMotion.dispose();
     _historyCtrl.dispose();
@@ -365,6 +386,9 @@ class _BuildAgentPageState extends State<BuildAgentPage>
         final t = m.text.trim().replaceAll('\n', ' ');
         return t.length > 26 ? '${t.substring(0, 26)}…' : t;
       }
+      if (m.isUser && m.hasImages) {
+        return '图片硬件分析';
+      }
     }
     return 'AI 装机对话';
   }
@@ -372,6 +396,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
   void _startNewChat() {
     if (_running) return;
     _tweaksCtrl.value = 0;
+    _clearPendingImages(deleteFiles: true);
     setState(() {
       _session = AgentSessionState(sessionId: AgentController.newSessionId());
       _messages.clear();
@@ -386,6 +411,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
   void _openHistoryThread(AgentChatThread thread) {
     if (_running) return;
     _tweaksCtrl.value = 0;
+    _clearPendingImages(deleteFiles: true);
     setState(() {
       _session = thread.session;
       _messages
@@ -400,15 +426,73 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     _scrollToBottom();
   }
 
+  Future<String?> _ensureManagedImageDirPath() async {
+    if (_managedImageDirPath != null) return _managedImageDirPath;
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final dir = Directory('${docs.path}/agent_chat_images');
+      _managedImageDirPath = _normalizeFsPath(dir.absolute.path);
+      return _managedImageDirPath;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String _normalizeFsPath(String p) =>
+      p.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '').toLowerCase();
+
+  bool _isManagedChatImage(String path) {
+    if (path.isEmpty || path.contains('..')) return false;
+    final managed = _managedImageDirPath;
+    if (managed != null) {
+      final norm = _normalizeFsPath(File(path).absolute.path);
+      return norm.startsWith('$managed/') &&
+          !norm.substring(managed.length + 1).contains('/');
+    }
+    return false;
+  }
+
+  void _clearPendingImages({required bool deleteFiles}) {
+    if (_pendingImages.isEmpty) return;
+    final copy = List<String>.from(_pendingImages);
+    _pendingImages.clear();
+    if (!deleteFiles) return;
+    for (final p in copy) {
+      if (!_isManagedChatImage(p)) continue;
+      try {
+        final f = File(p);
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _deleteThreadImageFiles(AgentChatThread thread) async {
+    await _ensureManagedImageDirPath();
+    for (final m in thread.messages) {
+      for (final p in m.imagePaths) {
+        if (!_isManagedChatImage(p)) continue;
+        try {
+          final f = File(p);
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
+    }
+  }
+
   Future<void> _deleteHistoryThread(AgentChatThread thread) async {
     final updated = await _chatStore.remove(thread.id);
     _pendingDeletes.add(thread.id);
     await _chatStore.savePendingDeleteIds(_pendingDeletes);
+    await _deleteThreadImageFiles(thread);
     if (!mounted) return;
-    if (_session.sessionId == thread.id) _tweaksCtrl.value = 0;
+    final isDeletingCurrent = _session.sessionId == thread.id;
+    if (isDeletingCurrent) {
+      _tweaksCtrl.value = 0;
+      _clearPendingImages(deleteFiles: true);
+    }
     setState(() {
       _history = updated;
-      if (_session.sessionId == thread.id) {
+      if (isDeletingCurrent) {
         _session = AgentSessionState(sessionId: AgentController.newSessionId());
         _messages.clear();
         _threadCreatedAt = DateTime.now().millisecondsSinceEpoch;
@@ -442,17 +526,130 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     return idx >= 0 ? _messages[idx] : null;
   }
 
+  Future<String> _persistPickedImage(String srcPath, int seq) async {
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final dir = Directory('${docs.path}/agent_chat_images');
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      _managedImageDirPath = _normalizeFsPath(dir.absolute.path);
+      final lower = srcPath.toLowerCase();
+      final ext = lower.endsWith('.png')
+          ? 'png'
+          : lower.endsWith('.webp')
+              ? 'webp'
+              : 'jpg';
+      final dst =
+          '${dir.path}/img_${DateTime.now().millisecondsSinceEpoch}_$seq.$ext';
+      await File(srcPath).copy(dst);
+      return dst;
+    } catch (_) {
+      return srcPath;
+    }
+  }
+
+  Future<void> _pickChatImages(ImageSource source) async {
+    if (_running || _pickingImages) return;
+    final remaining = _kMaxChatImages - _pendingImages.length;
+    if (remaining <= 0) {
+      _snack('单次最多上传 $_kMaxChatImages 张图片');
+      return;
+    }
+    _pickingImages = true;
+    final originSessionId = _session.sessionId;
+    if (_tweaksExpanded) _setTweaksExpanded(false);
+    if (_moreMenuOpen) _setMoreMenuOpen(false, instant: true);
+
+    List<String> pickedPaths = const [];
+    try {
+      if (widget.imagePicker != null) {
+        pickedPaths = await widget.imagePicker!(source, remaining);
+      } else {
+        final picker = ImagePicker();
+        if (source == ImageSource.gallery && remaining > 1) {
+          final files = await picker.pickMultiImage(
+            maxWidth: 1280,
+            maxHeight: 1280,
+            imageQuality: 78,
+            limit: remaining,
+          );
+          pickedPaths = [for (final f in files) f.path];
+        } else {
+          final file = await picker.pickImage(
+            source: source,
+            maxWidth: 1280,
+            maxHeight: 1280,
+            imageQuality: 78,
+          );
+          if (file != null) pickedPaths = [file.path];
+        }
+      }
+      if (!mounted || pickedPaths.isEmpty || _session.sessionId != originSessionId) {
+        return;
+      }
+      final liveRemaining = _kMaxChatImages - _pendingImages.length;
+      if (liveRemaining <= 0) return;
+      final persisted = <String>[];
+      for (var i = 0; i < pickedPaths.length && persisted.length < liveRemaining; i++) {
+        final p = pickedPaths[i].trim();
+        if (p.isEmpty) continue;
+        persisted.add(
+          widget.imagePicker != null ? p : await _persistPickedImage(p, i),
+        );
+      }
+      if (!mounted || persisted.isEmpty) return;
+      if (_session.sessionId != originSessionId) {
+        for (final p in persisted) {
+          if (_isManagedChatImage(p)) {
+            try {
+              final f = File(p);
+              if (f.existsSync()) f.deleteSync();
+            } catch (_) {}
+          }
+        }
+        return;
+      }
+      setState(() {
+        _pendingImages.addAll(persisted);
+      });
+    } catch (_) {
+      if (mounted) _snack('读取图片失败，请检查相册或相机权限');
+    } finally {
+      _pickingImages = false;
+    }
+  }
+
+  void _removePendingImageAt(int idx) {
+    if (idx < 0 || idx >= _pendingImages.length) return;
+    final removed = _pendingImages.removeAt(idx);
+    setState(() {});
+    if (_isManagedChatImage(removed)) {
+      try {
+        final f = File(removed);
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+    }
+  }
+
   Future<void> _submit([String? preset]) async {
     final text = (preset ?? _input.text).trim();
-    if (text.isEmpty || _running) return;
+    final attachedImages = preset == null
+        ? List<String>.from(_pendingImages)
+        : const <String>[];
+    if ((text.isEmpty && attachedImages.isEmpty) || _running) return;
 
     FocusScope.of(context).unfocus();
     _setMoreMenuOpen(false, instant: true);
     _input.clear();
 
     if (_loadingLib || _controller == null) {
+      setState(() => _running = true);
       await _initController();
-      if (!mounted || _controller == null) return;
+      if (!mounted || _controller == null) {
+        if (mounted) setState(() => _running = false);
+        return;
+      }
     }
 
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -464,44 +661,63 @@ class _BuildAgentPageState extends State<BuildAgentPage>
       id: 'u_$now',
       role: 'user',
       text: text,
+      imagePaths: attachedImages,
+      imageCount: attachedImages.length,
       createdAt: now,
     );
 
     _setTweaksExpanded(false);
     setState(() {
+      _pendingImages.clear();
       _messages.add(userMsg);
       _running = true;
-      _thinkingStage = '正在思考回复';
+      _thinkingStage =
+          attachedImages.isNotEmpty ? '正在识别与分析图片' : '正在思考回复';
       _streamingMsgId = null;
     });
     _scrollToBottom();
 
     try {
-      final res = await _controller!.handleMessage(
-        text: text,
-        session: _session,
-        turnId: userMsg.id,
-        enableAiExplain: _enableAiExplain,
-        enableCloudQuotes:
-            widget.gateway != null || AuthService.instance.isLoggedIn,
-        onTrace: (step) {
-          if (!mounted) return;
-          setState(() => _thinkingStage = _stageCopyFor(step.kind));
-        },
-      );
+      final res = attachedImages.isNotEmpty
+          ? await _controller!.handleImageMessage(
+              imagePaths: attachedImages,
+              text: text,
+              session: _session,
+              turnId: userMsg.id,
+              ocrExtractor: widget.ocrExtractor,
+              onTrace: (step) {
+                if (!mounted) return;
+                setState(() => _thinkingStage = _stageCopyFor(step.kind));
+              },
+            )
+          : await _controller!.handleMessage(
+              text: text,
+              session: _session,
+              turnId: userMsg.id,
+              enableAiExplain: _enableAiExplain,
+              enableCloudQuotes:
+                  widget.gateway != null || AuthService.instance.isLoggedIn,
+              onTrace: (step) {
+                if (!mounted) return;
+                setState(() => _thinkingStage = _stageCopyFor(step.kind));
+              },
+            );
       if (!mounted) return;
 
       final snapshots = [
         for (final p in res.plans) AgentPlanSnapshot.fromRanked(p),
+        ...res.importedSnapshots,
       ];
-      final replyText = snapshots.isNotEmpty
-          ? (res.explanation?.why.isNotEmpty == true
-              ? res.explanation!.why
-              : '已按你的要求整理好 ${snapshots.length} 套配置方案')
-          : (res.chatReply ??
-              res.clarification ??
-              res.shortfallHint ??
-              '想配电脑的话告诉我预算和用途就行，也可以直接问我硬件问题');
+      final replyText =
+          (res.chatReply != null && res.chatReply!.trim().isNotEmpty)
+              ? res.chatReply!
+              : snapshots.isNotEmpty
+                  ? (res.explanation?.why.isNotEmpty == true
+                      ? res.explanation!.why
+                      : '已按你的要求整理好 ${snapshots.length} 套配置方案')
+                  : (res.clarification ??
+                      res.shortfallHint ??
+                      '想配电脑的话告诉我预算和用途就行，也可以直接问我硬件问题');
       final tradeNote = snapshots.isNotEmpty ? (res.explanation?.trade ?? '') : '';
       final stepLines = [
         for (final t in res.traces) '${t.title}  ${t.detail}',
@@ -515,6 +731,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
         plans: snapshots,
         selectedPlanIdx: 0,
         steps: stepLines,
+        reasoning: res.reasoningSteps,
         createdAt: DateTime.now().millisecondsSinceEpoch,
       );
 
@@ -555,6 +772,8 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     switch (kind) {
       case TraceStepKind.parse:
         return '正在理解你的装机需求';
+      case TraceStepKind.vision:
+        return '正在识别与分析图片';
       case TraceStepKind.catalog:
         return '正在检索本地硬件库';
       case TraceStepKind.optimize:
@@ -752,7 +971,8 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     final bottomPad = MediaQuery.paddingOf(context).bottom;
     final topChromeClearance =
         topPad + kToolbarHeight + (hasMultiPlans ? 66.0 : 0.0);
-    final bottomChromeClearance = bottomPad + 80.0;
+    final bottomChromeClearance =
+        bottomPad + 80.0 + (_pendingImages.isNotEmpty ? 68.0 : 0.0);
 
     final mainScaffold = Scaffold(
       body: Stack(
@@ -1153,11 +1373,56 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     );
   }
 
-  /// 右对齐轻量用户气泡：柔和主题晕色，无沉重阴影
+  void _openImagePreview(String path) {
+    final file = File(path);
+    if (!file.existsSync()) return;
+    showDialog<void>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.90),
+      builder: (ctx) => GestureDetector(
+        onTap: () => Navigator.of(ctx).pop(),
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          body: Stack(
+            children: [
+              Center(
+                child: InteractiveViewer(
+                  minScale: 0.8,
+                  maxScale: 4.0,
+                  child: Image.file(file, fit: BoxFit.contain),
+                ),
+              ),
+              Positioned(
+                top: MediaQuery.paddingOf(ctx).top + 8,
+                right: 12,
+                child: IconButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  tooltip: '关闭预览',
+                  icon: const Icon(
+                    Icons.close_rounded,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 右对齐轻量用户气泡：柔和主题晕色，无沉重阴影，支持附带图片预览
   Widget _userBubble(ThemeData theme, AgentChatMessage msg) {
     final scheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final maxW = MediaQuery.sizeOf(context).width * 0.78;
+    final existingPaths = [
+      for (final p in msg.imagePaths)
+        if (File(p).existsSync()) p,
+    ];
+    final hasLocalImgs = existingPaths.isNotEmpty;
+    final hasPlaceholder = !hasLocalImgs && msg.hasImages;
+
     return Padding(
       padding: const EdgeInsets.only(top: 6, bottom: 14),
       child: Align(
@@ -1182,13 +1447,94 @@ class _BuildAgentPageState extends State<BuildAgentPage>
               ),
             ),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              child: Text(
-                msg.text,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: scheme.onSurface,
-                  height: 1.45,
-                ),
+              padding: EdgeInsets.fromLTRB(
+                hasLocalImgs ? 10 : 14,
+                hasLocalImgs ? 10 : 10,
+                hasLocalImgs ? 10 : 14,
+                10,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (hasLocalImgs)
+                    existingPaths.length == 1
+                        ? GestureDetector(
+                            onTap: () => _openImagePreview(existingPaths.first),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(kInnerRadius),
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 210,
+                                  maxHeight: 220,
+                                ),
+                                child: Image.file(
+                                  File(existingPaths.first),
+                                  fit: BoxFit.cover,
+                                  cacheWidth: 480,
+                                ),
+                              ),
+                            ),
+                          )
+                        : Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            alignment: WrapAlignment.end,
+                            children: [
+                              for (final p in existingPaths)
+                                GestureDetector(
+                                  onTap: () => _openImagePreview(p),
+                                  child: ClipRRect(
+                                    borderRadius:
+                                        BorderRadius.circular(kInnerRadius),
+                                    child: SizedBox(
+                                      width: 82,
+                                      height: 82,
+                                      child: Image.file(
+                                        File(p),
+                                        fit: BoxFit.cover,
+                                        cacheWidth: 240,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                  if (hasPlaceholder)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.image_outlined,
+                          size: 15,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          '已上传 ${msg.effectiveImageCount} 张图片',
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  if (msg.text.isNotEmpty) ...[
+                    if (hasLocalImgs || hasPlaceholder)
+                      const SizedBox(height: 8),
+                    Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: hasLocalImgs ? 4 : 0,
+                      ),
+                      child: Text(
+                        msg.text,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: scheme.onSurface,
+                          height: 1.45,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
           ),
@@ -1256,6 +1602,15 @@ class _BuildAgentPageState extends State<BuildAgentPage>
               if (_streamingMsgId == msg.id) _streamingMsgId = null;
             },
           ),
+          if (msg.reasoning.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            _reasoningChainSection(
+              theme,
+              msg.reasoning,
+              initiallyExpanded: isLatestPlan ||
+                  (active == null && msgIndex == _messages.length - 1),
+            ),
+          ],
           if (active != null) ...[
             const SizedBox(height: 12),
             if (isLatestPlan)
@@ -1320,7 +1675,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
             beforeRadar: _radarFor(previousSnap.plan),
             afterRadar: radar,
           );
-    final gradeText = _gradeLabel(snap.grade);
+    final gradeText = _gradeLabel(snap.grade, planLabel: snap.label);
     final gradeColor = _gradeColor(snap.grade, scheme, colors);
     final parts = _orderedParts(snap.plan);
 
@@ -1401,7 +1756,11 @@ class _BuildAgentPageState extends State<BuildAgentPage>
                     child: Text(
                       w,
                       style: theme.textTheme.bodySmall?.copyWith(
-                        color: w.contains('低于') || w.contains('核实')
+                        color: w.contains('低于') ||
+                                w.contains('核实') ||
+                                w.contains('不兼容') ||
+                                w.contains('不够') ||
+                                w.contains('混插')
                             ? colors.warning
                             : scheme.onSurfaceVariant,
                       ),
@@ -1432,11 +1791,28 @@ class _BuildAgentPageState extends State<BuildAgentPage>
                         Icon(Icons.radar, size: 17, color: scheme.primary),
                         const SizedBox(width: 6),
                         Expanded(
-                          child: Text(
-                            '六维场景验证',
-                            style: theme.textTheme.labelLarge?.copyWith(
-                              fontWeight: FontWeight.w700,
-                            ),
+                          child: Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  '六维场景验证',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelLarge?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              if (radar.hasEstimated) ...[
+                                const SizedBox(width: 6),
+                                Text(
+                                  '含估算',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                         Text(
@@ -1466,24 +1842,41 @@ class _BuildAgentPageState extends State<BuildAgentPage>
           const Divider(indent: 16, endIndent: 16),
           for (var i = 0; i < parts.length; i++) ...[
             if (i > 0) const Divider(indent: 52, endIndent: 16),
-            _partRow(
-              theme,
-              scheme,
-              colors,
-              slotKey: parts[i].$1,
-              label: parts[i].$2,
-              comp: parts[i].$3,
-              meta: snap.partMeta[parts[i].$1],
-              onCalibrate: parts[i].$1 == 'cooler'
-                  ? null
-                  : () => _showPriceCalibrationDialog(
-                        msgIndex: msgIndex,
-                        planIdx: planIdx,
-                        slotKey: parts[i].$1,
-                        comp: parts[i].$3,
-                        meta: snap.partMeta[parts[i].$1],
-                      ),
-            ),
+            () {
+              final resolved = resolveHardware(
+                parts[i].$3.category,
+                parts[i].$3.model,
+                _library,
+                brand: parts[i].$3.brand,
+              );
+              return _partRow(
+                theme,
+                scheme,
+                colors,
+                slotKey: parts[i].$1,
+                label: parts[i].$2,
+                comp: parts[i].$3,
+                meta: snap.partMeta[parts[i].$1],
+                resolved: resolved,
+                onSelectOption: resolved.options.isEmpty
+                    ? null
+                    : (opt) => _applyDisambiguationOption(
+                          msgIndex: msgIndex,
+                          planIdx: planIdx,
+                          slotKey: parts[i].$1,
+                          option: opt,
+                        ),
+                onCalibrate: parts[i].$1 == 'cooler'
+                    ? null
+                    : () => _showPriceCalibrationDialog(
+                          msgIndex: msgIndex,
+                          planIdx: planIdx,
+                          slotKey: parts[i].$1,
+                          comp: parts[i].$3,
+                          meta: snap.partMeta[parts[i].$1],
+                        ),
+              );
+            }(),
           ],
           const Divider(indent: 16, endIndent: 16),
           Padding(
@@ -1865,6 +2258,83 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     );
   }
 
+  /// 极简无框选配思维链：以细竖轨清晰展示需求拆解到硬件选型的推理过程，不套卡片框
+  Widget _reasoningChainSection(
+    ThemeData theme,
+    List<ReasoningStep> steps, {
+    required bool initiallyExpanded,
+  }) {
+    final scheme = theme.colorScheme;
+    return GlassExpandable(
+      framed: false,
+      initiallyExpanded: initiallyExpanded,
+      header: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.account_tree_outlined,
+            size: 15,
+            color: scheme.primary,
+          ),
+          const SizedBox(width: 6),
+          Text(
+            '选配思路',
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: scheme.onSurface,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            '${steps.length} 步推理',
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+      body: Padding(
+        padding: const EdgeInsets.only(left: 6, top: 8, bottom: 4),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            border: Border(
+              left: BorderSide(
+                color: scheme.outlineVariant.withValues(alpha: 0.55),
+                width: 1.5,
+              ),
+            ),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(left: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (var i = 0; i < steps.length; i++) ...[
+                  if (i > 0) const SizedBox(height: 8),
+                  Text(
+                    steps[i].title,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: scheme.primary,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    steps[i].detail,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      height: 1.45,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   /// 极简无框折叠验证记录，不含任何 Token 或底层引擎信息
   Widget _collapsedTrace(ThemeData theme, List<String> steps) {
     final scheme = theme.colorScheme;
@@ -2012,6 +2482,8 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     required String label,
     required PlanComponent comp,
     AgentPartPriceMeta? meta,
+    ResolvedHardware? resolved,
+    ValueChanged<DisambiguationOption>? onSelectOption,
     VoidCallback? onCalibrate,
   }) {
     final title =
@@ -2020,10 +2492,20 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     final freshness = meta?.freshnessLabel ?? '';
     final showFreshness = freshness.isNotEmpty && freshness != '参考价';
     final isLocked = freshness == '实价锁定';
-    final isUsedOrWarn = meta != null &&
-        (meta.track == PriceTrack.used ||
-            meta.track == PriceTrack.salvage ||
-            freshness == '旧行情待核');
+    final gpuRisk = comp.category == '显卡'
+        ? assessGpuReliabilityRisk(
+            comp.model,
+            releaseYear: resolved?.releaseYear,
+          )
+        : null;
+    final isHighMiningGpu = gpuRisk?.tier == GpuRiskTier.highMining;
+    final isRiskyGpu = gpuRisk != null && gpuRisk.isRisky;
+    final isUsedOrWarn = (meta != null &&
+            (meta.track == PriceTrack.used ||
+                meta.track == PriceTrack.salvage ||
+                freshness == '旧行情待核')) ||
+        (resolved != null && (resolved.needsConfirm || resolved.isReview)) ||
+        isRiskyGpu;
     final rangeValid = meta != null &&
         !isLocked &&
         meta.lowYuan > 0 &&
@@ -2032,16 +2514,22 @@ class _BuildAgentPageState extends State<BuildAgentPage>
             (meta.highYuan - meta.lowYuan) >=
                 math.max(20, (comp.price * 0.06).round()));
 
+    final badge = resolved?.badgeLabel;
+    final gpuRiskBadge = gpuRisk?.badge;
     final subtitleParts = <String>[
       label,
       if (showTrack) meta.track.label,
       if (showFreshness) freshness,
+      ?gpuRiskBadge,
+      ?badge,
     ];
-    final subtitleColor = isLocked
-        ? scheme.primary
-        : isUsedOrWarn
-            ? colors.warning
-            : scheme.onSurfaceVariant;
+    final subtitleColor = isHighMiningGpu
+        ? colors.danger
+        : isLocked
+            ? scheme.primary
+            : isUsedOrWarn
+                ? colors.warning
+                : scheme.onSurfaceVariant;
 
     final priceBlock = Column(
       crossAxisAlignment: CrossAxisAlignment.end,
@@ -2081,52 +2569,279 @@ class _BuildAgentPageState extends State<BuildAgentPage>
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          CategoryBadge(category: comp.category),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  subtitleParts.join('  '),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: subtitleParts.length > 1
-                        ? subtitleColor
-                        : scheme.onSurfaceVariant,
-                    fontWeight: FontWeight.w600,
-                  ),
+          Row(
+            children: [
+              CategoryBadge(category: comp.category),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      subtitleParts.join('  '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: subtitleParts.length > 1
+                            ? subtitleColor
+                            : scheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      title,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (gpuRisk != null &&
+                        gpuRisk.warning != null &&
+                        !(resolved?.isReview ?? false))
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          gpuRisk.warning!,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: isHighMiningGpu
+                                ? colors.danger
+                                : colors.warning,
+                          ),
+                        ),
+                      ),
+                    if (resolved != null &&
+                        resolved.isEstimated &&
+                        resolved.anchorNote != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          resolved.anchorNote!,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      )
+                    else if (resolved != null &&
+                        resolved.isReview &&
+                        resolved.confirmPrompt != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          resolved.confirmPrompt!,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: colors.warning,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
-                const SizedBox(height: 1),
-                Text(
-                  title,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          if (onCalibrate != null)
-            InkWell(
-              onTap: onCalibrate,
-              borderRadius: BorderRadius.circular(kInnerRadius),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-                child: priceBlock,
               ),
-            )
-          else
-            priceBlock,
-          const SizedBox(width: 2),
-          CopyModelButton(model: comp.model, brand: comp.brand),
+              const SizedBox(width: 8),
+              if (onCalibrate != null)
+                InkWell(
+                  onTap: onCalibrate,
+                  borderRadius: BorderRadius.circular(kInnerRadius),
+                  child: Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                    child: priceBlock,
+                  ),
+                )
+              else
+                priceBlock,
+              const SizedBox(width: 2),
+              CopyModelButton(model: comp.model, brand: comp.brand),
+            ],
+          ),
+          if (resolved != null &&
+              resolved.needsConfirm &&
+              resolved.options.isNotEmpty &&
+              onSelectOption != null)
+            Padding(
+              padding: const EdgeInsets.only(left: 44, top: 6),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    '确认规格',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: colors.warning,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  for (final opt in resolved.options)
+                    GlassPressFeedback(
+                      clipRadius: kPillRadius,
+                      child: OutlinedButton(
+                        onPressed: () => onSelectOption(opt),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          minimumSize: const Size(0, 30),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(kPillRadius),
+                          ),
+                          side: BorderSide(
+                            color: scheme.outlineVariant,
+                          ),
+                        ),
+                        child: Text(
+                          opt.label,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
         ],
       ),
     );
+  }
+
+  /// 一键确认歧义规格（如 5060 Ti 8GB/16GB 或 B760M DDR4/DDR5），原地重算兼容与六维雷达图
+  Future<void> _applyDisambiguationOption({
+    required int msgIndex,
+    required int planIdx,
+    required String slotKey,
+    required DisambiguationOption option,
+  }) async {
+    if (_running || msgIndex < 0 || msgIndex >= _messages.length) return;
+    final targetMsgId = _messages[msgIndex].id;
+    final resolvedIdx = _messages.indexWhere((m) => m.id == targetMsgId);
+    if (resolvedIdx < 0) return;
+    final msg = _messages[resolvedIdx];
+    if (planIdx < 0 || planIdx >= msg.plans.length) return;
+
+    final snap = msg.plans[planIdx];
+    final nextComponents = Map<String, PlanComponent>.from(snap.plan.components);
+    final nextStorages = List<PlanComponent>.from(snap.plan.storages);
+    final nextMeta = Map<String, AgentPartPriceMeta>.from(snap.partMeta);
+
+    PlanComponent? oldComp;
+    if (slotKey == 'storage' && nextStorages.isNotEmpty) {
+      oldComp = nextStorages[0];
+    } else if (slotKey.startsWith('storage:')) {
+      final sIdx = int.tryParse(slotKey.substring(8)) ?? 0;
+      if (sIdx >= 0 && sIdx < nextStorages.length) oldComp = nextStorages[sIdx];
+    } else {
+      oldComp = nextComponents[slotKey];
+    }
+    if (oldComp == null) return;
+
+    final newBrand = option.replacementBrand ?? oldComp.brand;
+    final newModel = option.replacementModel;
+    var newPrice = oldComp.price;
+    var newIsRef = oldComp.isRefPrice;
+
+    final aligned = findSpec(oldComp.category, newModel, _library);
+    final ctrl = _controller;
+    if (aligned != null && ctrl != null) {
+      final q = ctrl.priceEngine.quoteOf(aligned.id);
+      if (oldComp.isRefPrice || oldComp.price <= 0) {
+        if (q.isKnown) {
+          newPrice = q.midYuan.roundToDouble();
+          newIsRef = true;
+          nextMeta[slotKey] = AgentPartPriceMeta.fromQuote(q);
+        }
+      } else {
+        final existingMeta = nextMeta[slotKey];
+        nextMeta[slotKey] = AgentPartPriceMeta(
+          partId: aligned.id,
+          track: existingMeta?.track ?? q.track,
+          freshnessLabel: existingMeta?.freshnessLabel ?? '输入标价',
+          lowYuan: q.isKnown ? q.lowYuan.round() : (existingMeta?.lowYuan ?? 0),
+          highYuan: q.isKnown ? q.highYuan.round() : (existingMeta?.highYuan ?? 0),
+          asOfMs: DateTime.now().millisecondsSinceEpoch,
+        );
+      }
+    }
+
+    final updatedComp = oldComp.copyWith(
+      brand: newBrand,
+      model: newModel,
+      price: newPrice,
+      isRefPrice: newIsRef,
+    );
+    if (slotKey == 'storage' && nextStorages.isNotEmpty) {
+      nextStorages[0] = updatedComp;
+    } else if (slotKey.startsWith('storage:')) {
+      final sIdx = int.tryParse(slotKey.substring(8)) ?? 0;
+      if (sIdx >= 0 && sIdx < nextStorages.length) {
+        nextStorages[sIdx] = updatedComp;
+      }
+    } else {
+      nextComponents[slotKey] = updatedComp;
+    }
+
+    final nextPlan = BuildPlan(
+      id: snap.plan.id,
+      name: snap.plan.name,
+      components: nextComponents,
+      storages: nextStorages,
+      customPower: snap.plan.customPower,
+    );
+    final compatIssues = checkCompatibility(nextPlan, _library);
+    final nextWarnings = [for (final i in compatIssues.take(4)) i.message];
+    final gpuComp = nextComponents['gpu'];
+    if (gpuComp != null) {
+      final gpuRes = resolveHardware('显卡', gpuComp.model, _library, brand: gpuComp.brand);
+      final gpuRisk = assessGpuReliabilityRisk(gpuComp.model, releaseYear: gpuRes.releaseYear);
+      if (gpuRisk.tier == GpuRiskTier.highMining || gpuRisk.tier == GpuRiskTier.miningRisk) {
+        nextWarnings.add('显卡属${gpuRisk.badge}型号，${gpuRisk.warning}');
+      }
+    }
+    final hasConflict = compatIssues.any(
+      (i) => i.message.contains('不兼容') || i.message.contains('不够'),
+    );
+    final missingCore = !nextComponents.containsKey('cpu') ||
+        !nextComponents.containsKey('motherboard') ||
+        !nextComponents.containsKey('ram');
+    final hasRefPrices = nextComponents.values.any((c) => c.isRefPrice) ||
+        nextStorages.any((c) => c.isRefPrice);
+    final radar = computeRadarSummary(nextPlan, _library);
+    final focus = analyzeRadarFocus(radar.capAxes);
+    final nextMid = nextPlan.total.round();
+    final nextHigh = math.max(nextMid, snap.highTotalYuan + (newPrice - oldComp.price).round());
+    final nextGrade = hasConflict
+        ? FeasibilityGrade.f
+        : (nextWarnings.isNotEmpty || missingCore)
+            ? FeasibilityGrade.b
+            : hasRefPrices
+                ? FeasibilityGrade.c
+                : FeasibilityGrade.a;
+
+    final nextSnap = snap.copyWith(
+      plan: nextPlan,
+      midTotalYuan: nextMid,
+      highTotalYuan: nextHigh,
+      grade: nextGrade,
+      focusHeadline: focus.headline,
+      warnings: nextWarnings,
+      partMeta: nextMeta,
+    );
+    final nextPlans = List<AgentPlanSnapshot>.from(msg.plans);
+    nextPlans[planIdx] = nextSnap;
+
+    setState(() {
+      _radarCache.clear();
+      _messages[resolvedIdx] = msg.copyWith(plans: nextPlans);
+      if (resolvedIdx == _latestPlanMsgIndex && planIdx == msg.selectedPlanIdx) {
+        _session = _session.withMemory(currentPlan: nextPlan);
+      }
+    });
+    await _persistCurrentThread();
   }
 
   String? _resolvePartId(PlanComponent comp, AgentPartPriceMeta? meta) {
@@ -2144,6 +2859,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     required PlanComponent comp,
     AgentPartPriceMeta? meta,
   }) async {
+    if (_running) return;
     final ctrl = _controller;
     final partId = _resolvePartId(comp, meta);
     if (ctrl == null || partId == null) return;
@@ -2263,13 +2979,25 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     );
   }
 
-  String _gradeLabel(FeasibilityGrade grade) => switch (grade) {
-        FeasibilityGrade.a => '预算稳妥',
-        FeasibilityGrade.b => '合预算 留意波动',
-        FeasibilityGrade.c => '参考估价 待核实',
+  String _gradeLabel(FeasibilityGrade grade, {String planLabel = ''}) {
+    final isImported = planLabel == '图内配置单' || planLabel == '识别配置单';
+    if (isImported) {
+      return switch (grade) {
+        FeasibilityGrade.a => '兼容通过',
+        FeasibilityGrade.b => '留意兼容项',
+        FeasibilityGrade.c => '参考估价',
         FeasibilityGrade.d => '超出预算',
         FeasibilityGrade.f => '存在兼容冲突',
       };
+    }
+    return switch (grade) {
+      FeasibilityGrade.a => '预算稳妥',
+      FeasibilityGrade.b => '合预算 留意波动',
+      FeasibilityGrade.c => '参考估价 待核实',
+      FeasibilityGrade.d => '超出预算',
+      FeasibilityGrade.f => '存在兼容冲突',
+    };
+  }
 
   Color _gradeColor(
     FeasibilityGrade grade,
@@ -2283,6 +3011,75 @@ class _BuildAgentPageState extends State<BuildAgentPage>
         FeasibilityGrade.d || FeasibilityGrade.f => colors.danger,
       };
 
+  Widget _pendingImageStrip(ThemeData theme) {
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8, left: 4, right: 4),
+      child: SizedBox(
+        height: 58,
+        child: Row(
+          children: [
+            for (var i = 0; i < _pendingImages.length; i++)
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    GestureDetector(
+                      onTap: () => _openImagePreview(_pendingImages[i]),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(kInnerRadius),
+                        child: SizedBox(
+                          width: 56,
+                          height: 56,
+                          child: Image.file(
+                            File(_pendingImages[i]),
+                            fit: BoxFit.cover,
+                            cacheWidth: 168,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      top: -10,
+                      right: -10,
+                      child: Tooltip(
+                        message: '移除图片',
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => _removePendingImageAt(i),
+                          child: SizedBox(
+                            width: 32,
+                            height: 32,
+                            child: Center(
+                              child: Container(
+                                width: 20,
+                                height: 20,
+                                decoration: BoxDecoration(
+                                  color: scheme.scrim.withValues(alpha: 0.72),
+                                  shape: BoxShape.circle,
+                                ),
+                                alignment: Alignment.center,
+                                child: const Icon(
+                                  Icons.close_rounded,
+                                  size: 13,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _composer(ThemeData theme, {required bool hasPlan}) {
     final scheme = theme.colorScheme;
     return Padding(
@@ -2290,6 +3087,7 @@ class _BuildAgentPageState extends State<BuildAgentPage>
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (_pendingImages.isNotEmpty) _pendingImageStrip(theme),
           GlassFrostedSurface(
             radius: kPillRadius,
             blurSigma: 20.0,
@@ -2332,9 +3130,33 @@ class _BuildAgentPageState extends State<BuildAgentPage>
                         ),
                       ),
                     ),
-                  )
-                else
-                  const SizedBox(width: 16),
+                  ),
+                Padding(
+                  padding: EdgeInsets.only(left: hasPlan ? 0 : 4),
+                  child: GlassMoreMenuButton(
+                    tooltip: '上传图片',
+                    icon: Icons.add_photo_alternate_outlined,
+                    iconSize: 19,
+                    iconColor: _pendingImages.isNotEmpty
+                        ? scheme.primary
+                        : scheme.onSurfaceVariant,
+                    compact: true,
+                    enabled: !_running,
+                    width: 156,
+                    itemsBuilder: (_) => [
+                      GlassMenuAction(
+                        icon: Icons.photo_library_outlined,
+                        label: '从相册选择',
+                        onTap: () => _pickChatImages(ImageSource.gallery),
+                      ),
+                      GlassMenuAction(
+                        icon: Icons.photo_camera_outlined,
+                        label: '拍照上传',
+                        onTap: () => _pickChatImages(ImageSource.camera),
+                      ),
+                    ],
+                  ),
+                ),
                 Expanded(
                   child: TextField(
                     controller: _input,

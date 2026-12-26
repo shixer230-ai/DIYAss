@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import '../models/build_plan.dart';
 import '../models/hardware_spec.dart';
 import 'compat_check.dart';
+import 'hardware_resolver.dart';
 import 'value_index.dart';
 
 /// 雷达图算法版本标识
@@ -117,6 +118,8 @@ class RadarSummary {
   final double? psuTarget;
   final String? backendHint;
   final double? referencePrice;
+  final bool hasEstimated;
+  final bool hasNeedsConfirm;
 
   const RadarSummary({
     required this.perfAxes,
@@ -127,6 +130,8 @@ class RadarSummary {
     required this.psuTarget,
     required this.backendHint,
     this.referencePrice,
+    this.hasEstimated = false,
+    this.hasNeedsConfirm = false,
   });
 }
 
@@ -553,29 +558,45 @@ RadarSummary computeRadarSummary(BuildPlan plan, List<HardwareSpec> lib) {
   final gpu = plan['gpu'];
   final ramComp = plan['ram'];
   final psuComp = plan['psu'];
+  final mbComp = plan['motherboard'];
 
-  // 未选独显时检查 CPU 是否带内置核显（有核显按参考档位估算，明确无核显则保持待测并提示无法亮机）
-  final igpu = gpu == null && cpu != null ? estimateIntegratedGpu(cpu.model) : null;
+  final cpuRes = cpu == null
+      ? null
+      : resolveHardware('CPU', cpu.model, lib, brand: cpu.brand);
+  final gpuRes = gpu == null
+      ? null
+      : resolveHardware('显卡', gpu.model, lib, brand: gpu.brand);
+  final ramRes = ramComp == null
+      ? null
+      : resolveHardware('内存', ramComp.model, lib, brand: ramComp.brand);
+  final psuRes = psuComp == null
+      ? null
+      : resolveHardware('电源', psuComp.model, lib, brand: psuComp.brand);
+  final mbRes = mbComp == null
+      ? null
+      : resolveHardware('主板', mbComp.model, lib, brand: mbComp.brand);
+
+  // 未选独显时检查 CPU 是否带内置核显（锚点明确无核显时不继承锚点核显）
+  final cpuExplicitNoIgpu = cpuRes?.hasIntegratedGpu == false;
+  final igpu = gpu == null && cpu != null && !cpuExplicitNoIgpu
+      ? estimateIntegratedGpu(
+          cpuRes?.catalogSpec?.model ?? expandEcommerceShorthand('CPU', cpu.model),
+        )
+      : null;
   final usingIgpu = gpu == null && igpu != null;
 
-  final rawTimeSpy = gpu == null ? null : valueOf(gpu, '3DMark Time Spy', lib);
-  final rawFireStrike =
-      gpu == null || rawTimeSpy != null ? null : valueOf(gpu, '3DMark Fire Strike', lib);
+  final rawTimeSpy = gpuRes?.gpuTimeSpy;
+  final rawFireStrike = rawTimeSpy != null ? null : gpuRes?.gpuFireStrike;
   // 老款 DX11 显卡缺 Time Spy 时，按 Fire Strike × 0.37 折算（GTX 970≈3600 / 980Ti≈5000）
   final usedFireStrikeFallback = rawTimeSpy == null && rawFireStrike != null;
   final gpuTimeSpy = usingIgpu
       ? igpu.timeSpy
       : (rawTimeSpy ?? (usedFireStrikeFallback ? rawFireStrike * 0.37 : null));
 
-  // 1) 智能提取内存容量 / 电源额定功率 / 显存：先查库，查不到再从型号字符串解析
-  final ramExact = _specNum(ramComp, '容量', lib) ??
-      (ramComp == null ? null : parseRamGbFromModel(ramComp.model));
-  final psuWatts = _specNum(psuComp, '额定功率', lib) ??
-      (psuComp == null ? null : parsePsuWattsFromModel(psuComp.model));
-  final vramExact = usingIgpu
-      ? igpu.vramGb
-      : (_specNum(gpu, '显存', lib) ??
-          (gpu == null ? null : parseVramGbFromModel(gpu.model)));
+  // 1) 智能提取内存容量 / 电源额定功率 / 显存：优先结构化解析结果
+  final ramExact = ramRes?.ramGb;
+  final psuWatts = psuRes?.psuRatedWatts;
+  final vramExact = usingIgpu ? igpu.vramGb : gpuRes?.vramGb;
 
   // 2) 优雅降级：有 CPU+显卡/核显 但未填内存/显存时，按主流 16GB/8GB 兜底估算，避免 6 个场景轴全黑
   final usedFallbackRam = ramExact == null && cpu != null && gpuTimeSpy != null;
@@ -584,21 +605,24 @@ RadarSummary computeRadarSummary(BuildPlan plan, List<HardwareSpec> lib) {
       vramExact == null && gpu != null && gpuTimeSpy != null;
   final effectiveVram = vramExact ?? (usedFallbackVram ? 8.0 : null);
 
+  final resolvedCpuModel = cpuRes?.catalogSpec?.model ??
+      (cpu == null ? null : expandEcommerceShorthand('CPU', cpu.model));
+
   final raw = scoreRadarRaw({
-    'cpuModel': cpu?.model,
-    'gb6': cpu == null ? null : valueOf(cpu, 'Geekbench 6 单核', lib),
-    'r23s': cpu == null ? null : valueOf(cpu, 'Cinebench R23 单核', lib),
-    'zs': cpu == null ? null : valueOf(cpu, 'CPU-Z 单核', lib),
-    'r23m': cpu == null ? null : valueOf(cpu, 'Cinebench R23 多核', lib),
-    'zm': cpu == null ? null : valueOf(cpu, 'CPU-Z 多核', lib),
-    'tdp': _specNum(cpu, '默认TDP', lib),
+    'cpuModel': resolvedCpuModel,
+    'gb6': cpuRes?.gb6Single,
+    'r23s': cpuRes?.r23Single,
+    'zs': cpuRes?.cpuzSingle,
+    'r23m': cpuRes?.r23Multi,
+    'zm': cpuRes?.cpuzMulti,
+    'tdp': cpuRes?.cpuTdp,
     'hasGpu': gpu != null || usingIgpu,
     'isIgpu': usingIgpu,
-    'gpuBrand': gpu?.brand,
+    'gpuBrand': gpuRes?.gpuBrand ?? gpu?.brand,
     'timeSpy': gpuTimeSpy,
     'vram': effectiveVram,
-    'gpuW': usingIgpu ? 0.0 : _specNum(gpu, '功耗', lib),
-    'recommendedW': usingIgpu ? null : _specNum(gpu, '建议电源', lib),
+    'gpuW': usingIgpu ? 0.0 : gpuRes?.gpuWatts,
+    'recommendedW': usingIgpu ? null : gpuRes?.gpuRecommendedPsu,
     'ram': effectiveRam,
     'psuW': psuWatts,
     'price': plan.total > 0 ? plan.total : null,
@@ -608,6 +632,32 @@ RadarSummary computeRadarSummary(BuildPlan plan, List<HardwareSpec> lib) {
 
   final a = Map<String, double?>.from(raw.axes);
   final notes = List<String>.from(raw.notes);
+
+  if (cpuRes != null && cpuRes.isEstimated && cpuRes.anchorNote != null) {
+    notes.insert(0, 'CPU ${cpuRes.anchorNote}，跑分仅供参考');
+  } else if (cpuRes != null && cpuRes.isReview) {
+    notes.insert(0, 'CPU 疑似魔改或移动版，暂不套用桌面跑分');
+  }
+  if (gpuRes != null && gpuRes.isEstimated && gpuRes.anchorNote != null) {
+    notes.insert(0, '显卡 ${gpuRes.anchorNote}，跑分仅供参考');
+  } else if (gpuRes != null && gpuRes.isReview) {
+    notes.insert(0, '显卡疑似魔改或移动版，暂不套用桌面跑分');
+  } else if (gpuRes != null && gpuRes.needsConfirm && gpuRes.confirmPrompt != null) {
+    notes.add('显卡${gpuRes.confirmPrompt}');
+  }
+  if (mbRes != null && mbRes.needsConfirm && mbRes.confirmPrompt != null) {
+    notes.add('主板${mbRes.confirmPrompt}');
+  }
+  if (psuRes != null && psuRes.psuPeakOnly) {
+    notes.add('电源仅标峰值功率，请核对铭牌额定瓦数');
+  }
+
+  final hasEstimated =
+      (cpuRes?.isEstimated ?? false) || (gpuRes?.isEstimated ?? false);
+  final hasNeedsConfirm = (cpuRes?.needsConfirm ?? false) ||
+      (gpuRes?.needsConfirm ?? false) ||
+      (mbRes?.needsConfirm ?? false) ||
+      (psuRes?.needsConfirm ?? false);
 
   if (usingIgpu) {
     notes.remove('缺显卡建议电源，仅按负载余量估算');
@@ -782,6 +832,8 @@ RadarSummary computeRadarSummary(BuildPlan plan, List<HardwareSpec> lib) {
     psuTarget: raw.psuTarget,
     backendHint: backendHint,
     referencePrice: plan.total > 0 ? plan.total : null,
+    hasEstimated: hasEstimated,
+    hasNeedsConfirm: hasNeedsConfirm,
   );
 }
 
@@ -1064,26 +1116,18 @@ double _harmonic(double a, double b, double w) {
   return 1.0 / (w / a + (1.0 - w) / b);
 }
 
-/// 读取某配件某规格条目的数值（如「额定功率」「建议电源」「供电」），找不到返回 null
-double? _specNum(PlanComponent? comp, String label, List<HardwareSpec> lib) {
-  if (comp == null) return null;
-  final spec = findSpec(comp.category, comp.model, lib);
-  if (spec == null) return null;
-  for (final s in spec.specs) {
-    if (s.label == label) return parseBench(s.value);
-  }
-  return null;
-}
-
 /// 整机估算功耗（用于兼容等级电源余量检查，与评分核保持一致）
 double? _planPower(BuildPlan plan, List<HardwareSpec> lib) {
   final custom = _positive(plan.customPower);
   if (custom != null) return custom;
-  final tdp = _specNum(plan['cpu'], '默认TDP', lib);
+  final cpu = plan['cpu'];
+  final tdp = cpu == null
+      ? null
+      : resolveHardware('CPU', cpu.model, lib, brand: cpu.brand).cpuTdp;
   if (tdp == null) return totalPower(plan, lib);
   final gpu = plan['gpu'];
   if (gpu == null) return tdp + kPlatformBaseWatts;
-  final gpuW = _specNum(gpu, '功耗', lib);
+  final gpuW = resolveHardware('显卡', gpu.model, lib, brand: gpu.brand).gpuWatts;
   if (gpuW == null) return null;
   return tdp + gpuW + kPlatformBaseWatts;
 }
@@ -1091,85 +1135,27 @@ double? _planPower(BuildPlan plan, List<HardwareSpec> lib) {
 /// 电源余量是否充足：额定功率 ≥ 显卡建议电源，且 ≥ 整机功耗 × kPsuHeadroomRatio
 bool _psuHeadroomOk(BuildPlan plan, List<HardwareSpec> lib) {
   final psuComp = plan['psu'];
-  final psuW = _specNum(psuComp, '额定功率', lib) ??
-      (psuComp == null ? null : parsePsuWattsFromModel(psuComp.model));
+  final psuRes = psuComp == null
+      ? null
+      : resolveHardware('电源', psuComp.model, lib, brand: psuComp.brand);
+  final psuW = psuRes?.psuRatedWatts;
   if (psuW == null || psuW <= 0) return false;
   final power = _planPower(plan, lib);
   if (power != null && psuW < power * kPsuHeadroomRatio) return false;
-  final gpuSuggest = _specNum(plan['gpu'], '建议电源', lib);
+  final gpu = plan['gpu'];
+  final gpuSuggest = gpu == null
+      ? null
+      : resolveHardware('显卡', gpu.model, lib, brand: gpu.brand).gpuRecommendedPsu;
   if (gpuSuggest != null && psuW < gpuSuggest) return false;
   return true;
 }
 
 /// 从内存型号字符串提取总容量（GB），如「32GB」「16G×2」「16GB*2」「8G x 2」
-double? parseRamGbFromModel(String model) {
-  final text = model.trim();
-  if (text.isEmpty) return null;
-  // 先看是否有显式总容量（括号外），如「32GB（16G×2）」直接返回 32，避免重复乘算
-  final outside = text.replaceAll(RegExp(r'[（(][^）)]*[）)]'), ' ');
-  final kitOutside = RegExp(
-    r'(\d+)\s*(?:GB|G)\s*[×xX*]\s*(\d+)',
-    caseSensitive: false,
-  ).firstMatch(outside);
-  if (kitOutside != null) {
-    final per = double.tryParse(kitOutside.group(1)!);
-    final cnt = double.tryParse(kitOutside.group(2)!);
-    if (per != null && cnt != null) {
-      final total = per * cnt;
-      if (total >= 4 && total <= 512) return total;
-    }
-  }
-  final totalMatch = RegExp(
-    r'(?<![0-9])(\d+)\s*(?:GB|G)(?![A-Za-z0-9])',
-    caseSensitive: false,
-  ).firstMatch(outside);
-  if (totalMatch != null) {
-    final gb = double.tryParse(totalMatch.group(1)!);
-    if (gb != null && gb >= 4 && gb <= 512) return gb;
-  }
-  // 括号外没写总容量，再看整串里的套条写法（如「（16G×2）」）
-  final kitAny = RegExp(
-    r'(\d+)\s*(?:GB|G)\s*[×xX*]\s*(\d+)',
-    caseSensitive: false,
-  ).firstMatch(text);
-  if (kitAny != null) {
-    final per = double.tryParse(kitAny.group(1)!);
-    final cnt = double.tryParse(kitAny.group(2)!);
-    if (per != null && cnt != null) {
-      final total = per * cnt;
-      if (total >= 4 && total <= 512) return total;
-    }
-  }
-  final anyGb = RegExp(
-    r'(?<![0-9])(\d+)\s*(?:GB|G)(?![A-Za-z0-9])',
-    caseSensitive: false,
-  ).firstMatch(text);
-  if (anyGb != null) {
-    final gb = double.tryParse(anyGb.group(1)!);
-    if (gb != null && gb >= 4 && gb <= 512) return gb;
-  }
-  return null;
-}
+double? parseRamGbFromModel(String model) => parseRamAttributes(model).totalGb;
 
-/// 从电源型号字符串提取额定功率（W），如「长城 650W 金牌」「GX-750」「RM850x」「玄武 500K」
-double? parsePsuWattsFromModel(String model) {
-  final text = model.trim();
-  if (text.isEmpty) return null;
-  final explicit = RegExp(
-    r'(?<![0-9])(\d{3,4})\s*W(?![A-Za-z0-9])',
-    caseSensitive: false,
-  ).firstMatch(text);
-  if (explicit != null) {
-    final w = double.tryParse(explicit.group(1)!);
-    if (w != null && w >= 200 && w <= 2500) return w;
-  }
-  // 兼容常见电源型号编码里的功率数字（如 GX-750 / RM850x / 650K / A750GL）
-  for (final m in RegExp(r'(?<![0-9])(\d{3,4})(?![0-9])').allMatches(text)) {
-    final w = double.tryParse(m.group(1)!);
-    if (w != null && w >= 300 && w <= 2000 && w % 50 == 0) return w;
-  }
-  return null;
-}
+/// 从电源型号字符串提取额定功率（W），如「长城 650W 金牌」「GX-750」「RM850x」，自动过滤峰值虚标
+double? parsePsuWattsFromModel(String model) =>
+    parsePsuAttributes(model).ratedWatts;
 
 /// 从显卡型号字符串提取显存容量（GB），如「RTX 4060 Ti 16G」「RX 6750 GRE 12GB」
 double? parseVramGbFromModel(String model) {
@@ -1186,7 +1172,9 @@ double? parseVramGbFromModel(String model) {
 
 /// 主板供电是否充足：供电相数 ≥ kMbPhaseThreshold
 bool _mbPowerOk(BuildPlan plan, List<HardwareSpec> lib) {
-  final phases = _specNum(plan['motherboard'], '供电', lib);
+  final mb = plan['motherboard'];
+  if (mb == null) return false;
+  final phases = resolveHardware('主板', mb.model, lib, brand: mb.brand).vrmPhases;
   return phases != null && phases >= kMbPhaseThreshold;
 }
 
@@ -1224,22 +1212,34 @@ bool _mbPowerOk(BuildPlan plan, List<HardwareSpec> lib) {
     return RegExp(r'二手|淘金|拆机|清仓|翻新|矿卡|杂牌').hasMatch(text);
   }
 
-  // 1) 二手/拆机电源：电容老化与纹波风险最高，限制整机稳定性上限
+  // 1) 二手/拆机电源与峰值虚标电源：电容老化与纹波风险最高，严格限制整机稳定性上限
   final psu = plan['psu'];
-  final psuSpec = psu == null ? null : findSpec(psu.category, psu.model, lib);
+  final psuRes = psu == null
+      ? null
+      : resolveHardware('电源', psu.model, lib, brand: psu.brand);
+  final psuSpec = psuRes?.catalogSpec;
   if (isSalvageMarked(psu, psuSpec)) {
     penalty += 0.18;
     cap = math.min(cap, 0.72);
     reasons.add('二手拆机电源');
+  } else if (psuRes != null && psuRes.psuPeakOnly) {
+    penalty += 0.20;
+    cap = math.min(cap, 0.65);
+    reasons.add('峰值虚标电源');
   }
 
-  // 2) 寨板 / X99 / 停产十年前老平台主板
+  // 2) 寨板 / X99 / 停产十年前老平台主板，以及低端/弱供电板带高功耗 CPU
   final mb = plan['motherboard'];
+  final cpu = plan['cpu'];
+  final cpuRes = cpu == null
+      ? null
+      : resolveHardware('CPU', cpu.model, lib, brand: cpu.brand);
   if (mb != null) {
-    final mbSpec = findSpec(mb.category, mb.model, lib);
-    final mbChip = specText(mbSpec, '芯片组') ?? '';
-    final mbSock = (specText(mbSpec, '插槽') ?? '').toUpperCase();
-    final mbYear = releaseYearOf(mbSpec);
+    final mbRes = resolveHardware('主板', mb.model, lib, brand: mb.brand);
+    final mbSpec = mbRes.catalogSpec;
+    final mbChip = (mbRes.chipset ?? specText(mbSpec, '芯片组') ?? '').toUpperCase();
+    final mbSock = (mbRes.socket ?? specText(mbSpec, '插槽') ?? '').toUpperCase();
+    final mbYear = mbRes.releaseYear ?? releaseYearOf(mbSpec);
     final mbText = '${mb.brand} ${mb.model} $mbChip';
     if (RegExp(r'寨板|华南|精粤|机械师|X99|X79', caseSensitive: false)
         .hasMatch(mbText)) {
@@ -1253,34 +1253,60 @@ bool _mbPowerOk(BuildPlan plan, List<HardwareSpec> lib) {
       penalty += 0.08;
       cap = math.min(cap, 0.85);
       reasons.add('停产老旧主板');
+    } else if (cpuRes != null &&
+        (cpuRes.cpuTdp ?? 0) >= 120 &&
+        (RegExp(r'^(?:H610|H510|H410|A520|A620)$').hasMatch(mbChip) ||
+            (mbRes.vrmPhases != null && mbRes.vrmPhases! < 10))) {
+      penalty += 0.10;
+      cap = math.min(cap, 0.80);
+      reasons.add('主板供电偏紧带高功耗处理器');
     }
   }
 
-  // 3) 矿潮高危卡 / 二手翻新卡 / 2018 年及更早老旧显卡
+  // 3) 矿潮高危卡（RTX 3080/3070/3060Ti/3090、RX 580/590/5700 等）、RTX 20/30 系与停产老旧显卡
   final gpu = plan['gpu'];
   if (gpu != null) {
-    final gpuSpec = findSpec(gpu.category, gpu.model, lib);
-    final gpuYear = releaseYearOf(gpuSpec);
-    final isMiningEra = RegExp(
-      r'RX\s*(?:470|480|570|580|590|VEGA\s*56|VEGA\s*64|5700)|GTX\s*(?:1060|1070|1080)|RTX\s*2060|P106|CMP|矿卡',
-      caseSensitive: false,
-    ).hasMatch(gpu.model);
-    if (isSalvageMarked(gpu, gpuSpec) || isMiningEra) {
-      penalty += 0.12;
-      cap = math.min(cap, 0.85);
-      reasons.add('矿潮/二手老显卡');
-    } else if (gpuYear != null && gpuYear <= 2018) {
-      penalty += 0.08;
+    final gpuRes = resolveHardware('显卡', gpu.model, lib, brand: gpu.brand);
+    final gpuSpec = gpuRes.catalogSpec;
+    final gpuYear = gpuRes.releaseYear ?? releaseYearOf(gpuSpec);
+    final risk = assessGpuReliabilityRisk(gpu.model, releaseYear: gpuYear);
+    if (gpuRes.isReview) {
+      penalty += 0.25;
+      cap = math.min(cap, 0.55);
+      reasons.add('魔改/移动版显卡');
+    } else if (risk.tier == GpuRiskTier.highMining) {
+      penalty += risk.penalty;
+      cap = math.min(cap, risk.stabilityCap);
+      reasons.add('重度矿潮高危显卡（20/30 系或 580/590 等）');
+    } else if (risk.tier == GpuRiskTier.miningRisk || isSalvageMarked(gpu, gpuSpec)) {
+      penalty += math.max(risk.penalty, 0.12);
+      cap = math.min(cap, math.min(risk.stabilityCap, 0.78));
+      reasons.add('矿潮/二手翻新风险显卡');
+    } else if (risk.tier == GpuRiskTier.legacy) {
+      penalty += risk.penalty;
+      cap = math.min(cap, risk.stabilityCap);
       reasons.add('停产老旧显卡');
+    }
+
+    // 高瞬时功耗显卡（>=250W，如 3080/3090/4080/5080/7900XTX）若电源额定功率偏紧，下调稳定性上限
+    final gpuW = gpuRes.gpuWatts ?? 0;
+    final psuW = psuRes?.psuRatedWatts;
+    if (gpuW >= 250 && psuW != null && psuW < math.max(gpuW * 2.4, 750)) {
+      penalty += 0.08;
+      cap = math.min(cap, 0.82);
+      reasons.add('高功耗显卡电源瞬时余量偏紧');
     }
   }
 
   // 4) 洋垃圾至强 / 魔改 CPU / 停产多年老处理器
-  final cpu = plan['cpu'];
   if (cpu != null) {
-    final cpuSpec = findSpec(cpu.category, cpu.model, lib);
-    final cpuYear = releaseYearOf(cpuSpec);
-    if (isSalvageMarked(cpu, cpuSpec) ||
+    final cpuSpec = cpuRes?.catalogSpec;
+    final cpuYear = cpuRes?.releaseYear ?? releaseYearOf(cpuSpec);
+    if (cpuRes != null && cpuRes.isReview) {
+      penalty += 0.22;
+      cap = math.min(cap, 0.58);
+      reasons.add('魔改/工程样片处理器');
+    } else if (isSalvageMarked(cpu, cpuSpec) ||
         RegExp(r'至强|XEON|QTJ|魔改', caseSensitive: false).hasMatch(cpu.model) ||
         (cpuYear != null && cpuYear <= 2017)) {
       penalty += 0.06;

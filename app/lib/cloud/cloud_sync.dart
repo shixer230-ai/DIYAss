@@ -315,7 +315,7 @@ class CloudSync {
       data: {
         'v': 1,
         'mode': 'chat_sync_save',
-        'data': {'chat': thread.toJson()},
+        'data': {'chat': thread.toJson(includeLocalImages: false)},
       },
     );
     if (!res.isSuccess) {
@@ -355,7 +355,12 @@ class CloudSync {
     if (error is String && error.isNotEmpty) throw Exception(error);
     return asList(map['chats'])
         .whereType<Map>()
-        .map((e) => AgentChatThread.fromJson(Map<String, dynamic>.from(e)))
+        .map(
+          (e) => AgentChatThread.fromJson(
+            Map<String, dynamic>.from(e),
+            allowLocalImages: false,
+          ),
+        )
         .where((t) => t.messages.isNotEmpty)
         .toList();
   }

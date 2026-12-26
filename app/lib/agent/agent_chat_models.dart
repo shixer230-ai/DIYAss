@@ -4,6 +4,7 @@ import 'agent_models.dart';
 import 'plan_ranker.dart';
 import 'price_engine.dart';
 
+export 'agent_models.dart' show ReasoningStep;
 export 'price_engine.dart' show AgentPartPriceMeta, PriceTrack, PriceTrackX, parsePriceTrack;
 
 /// 单条 AI 回复里保存的推荐方案快照（六维雷达图在展示时按本地硬件库实时重算，保持同步载荷轻巧）
@@ -33,6 +34,9 @@ class AgentPlanSnapshot {
     BuildPlan? plan,
     int? midTotalYuan,
     int? highTotalYuan,
+    FeasibilityGrade? grade,
+    String? focusHeadline,
+    List<String>? warnings,
     Map<String, AgentPartPriceMeta>? partMeta,
   }) =>
       AgentPlanSnapshot(
@@ -40,9 +44,9 @@ class AgentPlanSnapshot {
         plan: plan ?? this.plan,
         midTotalYuan: midTotalYuan ?? this.midTotalYuan,
         highTotalYuan: highTotalYuan ?? this.highTotalYuan,
-        grade: grade,
-        focusHeadline: focusHeadline,
-        warnings: warnings,
+        grade: grade ?? this.grade,
+        focusHeadline: focusHeadline ?? this.focusHeadline,
+        warnings: warnings ?? this.warnings,
         partMeta: partMeta ?? this.partMeta,
       );
 
@@ -120,6 +124,9 @@ class AgentChatMessage {
     this.plans = const [],
     this.selectedPlanIdx = 0,
     this.steps = const [],
+    this.reasoning = const [],
+    this.imagePaths = const [],
+    this.imageCount = 0,
     required this.createdAt,
   });
 
@@ -130,10 +137,19 @@ class AgentChatMessage {
   final List<AgentPlanSnapshot> plans;
   final int selectedPlanIdx;
   final List<String> steps;
+  /// 面向用户的选配思维链步骤（需求拆解、预算分配、核心选型、平台配套、供电与取舍）
+  final List<ReasoningStep> reasoning;
+  /// 本机持久化保存的聊天图片路径（仅存本机，不上传云端数据库）
+  final List<String> imagePaths;
+  /// 图片张数元数据（随云端同步，跨设备恢复历史时用于占位提示）
+  final int imageCount;
   final int createdAt;
 
   bool get isUser => role == 'user';
   bool get hasPlans => plans.isNotEmpty;
+  int get effectiveImageCount =>
+      imagePaths.isNotEmpty ? imagePaths.length : imageCount;
+  bool get hasImages => effectiveImageCount > 0;
 
   AgentPlanSnapshot? get activePlan => plans.isEmpty
       ? null
@@ -142,6 +158,9 @@ class AgentChatMessage {
   AgentChatMessage copyWith({
     int? selectedPlanIdx,
     List<AgentPlanSnapshot>? plans,
+    List<ReasoningStep>? reasoning,
+    List<String>? imagePaths,
+    int? imageCount,
   }) =>
       AgentChatMessage(
         id: id,
@@ -151,10 +170,13 @@ class AgentChatMessage {
         plans: plans ?? this.plans,
         selectedPlanIdx: selectedPlanIdx ?? this.selectedPlanIdx,
         steps: steps,
+        reasoning: reasoning ?? this.reasoning,
+        imagePaths: imagePaths ?? this.imagePaths,
+        imageCount: imageCount ?? this.imageCount,
         createdAt: createdAt,
       );
 
-  Map<String, dynamic> toJson() => {
+  Map<String, dynamic> toJson({bool includeLocalImages = true}) => {
         'id': id,
         'role': role,
         'text': text,
@@ -164,15 +186,36 @@ class AgentChatMessage {
           'selectedPlanIdx': selectedPlanIdx,
         },
         if (steps.isNotEmpty) 'steps': steps,
+        if (reasoning.isNotEmpty)
+          'reasoning': [for (final r in reasoning) r.toJson()],
+        if (includeLocalImages && imagePaths.isNotEmpty)
+          'imagePaths': imagePaths,
+        if (effectiveImageCount > 0) 'imageCount': effectiveImageCount,
         'createdAt': createdAt,
       };
 
-  factory AgentChatMessage.fromJson(Map<String, dynamic> json) {
+  factory AgentChatMessage.fromJson(
+    Map<String, dynamic> json, {
+    bool allowLocalImages = true,
+  }) {
     final role = asString(json['role']) == 'user' ? 'user' : 'assistant';
     final rawPlans = asList(json['plans'])
         .whereType<Map>()
         .map((e) => AgentPlanSnapshot.fromJson(Map<String, dynamic>.from(e)))
         .toList();
+    final rawReasoning = asList(json['reasoning'])
+        .whereType<Map>()
+        .map((e) => ReasoningStep.fromJson(Map<String, dynamic>.from(e)))
+        .where((r) => r.title.isNotEmpty && r.detail.isNotEmpty)
+        .toList();
+    final paths = allowLocalImages
+        ? asList(json['imagePaths'])
+            .map((e) => '$e'.trim())
+            .where((e) => e.isNotEmpty)
+            .take(3)
+            .toList()
+        : const <String>[];
+    final count = asInt(json['imageCount']);
     return AgentChatMessage(
       id: asString(json['id'], 'm_${DateTime.now().microsecondsSinceEpoch}'),
       role: role,
@@ -184,6 +227,9 @@ class AgentChatMessage {
           .map((e) => '$e'.trim())
           .where((e) => e.isNotEmpty)
           .toList(),
+      reasoning: rawReasoning,
+      imagePaths: paths,
+      imageCount: count > 0 ? count : paths.length,
       createdAt: asInt(json['createdAt']),
     );
   }
@@ -231,22 +277,33 @@ class AgentChatThread {
         session: session ?? this.session,
       );
 
-  Map<String, dynamic> toJson() => {
+  Map<String, dynamic> toJson({bool includeLocalImages = true}) => {
         'id': id,
         'title': title,
         'createdAt': createdAt,
         'updatedAt': updatedAt,
-        'messages': [for (final m in messages) m.toJson()],
+        'messages': [
+          for (final m in messages)
+            m.toJson(includeLocalImages: includeLocalImages),
+        ],
         'session': session.toJson(),
       };
 
-  factory AgentChatThread.fromJson(Map<String, dynamic> json) {
+  factory AgentChatThread.fromJson(
+    Map<String, dynamic> json, {
+    bool allowLocalImages = true,
+  }) {
     final id = asString(json['id']).trim();
     final safeId =
         id.isEmpty ? 'ag1_${DateTime.now().millisecondsSinceEpoch}' : id;
     final msgs = asList(json['messages'])
         .whereType<Map>()
-        .map((e) => AgentChatMessage.fromJson(Map<String, dynamic>.from(e)))
+        .map(
+          (e) => AgentChatMessage.fromJson(
+            Map<String, dynamic>.from(e),
+            allowLocalImages: allowLocalImages,
+          ),
+        )
         .toList();
     final created = asInt(json['createdAt']);
     final updated = asInt(json['updatedAt']);

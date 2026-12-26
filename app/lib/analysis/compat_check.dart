@@ -1,5 +1,6 @@
 import '../models/build_plan.dart';
 import '../models/hardware_spec.dart';
+import 'hardware_resolver.dart';
 import 'value_index.dart';
 
 /// 一条兼容性问题（只提醒，不强制）
@@ -10,33 +11,36 @@ class CompatIssue {
 }
 
 /// 检查兼容性：CPU↔主板插槽、内存类型↔主板、电源功率↔整机功耗、CPU↔显卡发行代差
-/// 只做能确定的判断；匹配不到硬件库型号的配件跳过（不误报）
+/// 未入库配件自动走本地属性与芯片组规则解析，无法确定的字段跳过（不误报）
 List<CompatIssue> checkCompatibility(BuildPlan plan, List<HardwareSpec> lib) {
   final issues = <CompatIssue>[];
 
-  final cpuSpec = _lookup(plan['cpu'], 'CPU', lib);
-  final mbSpec = _lookup(plan['motherboard'], '主板', lib);
-  final ramSpec = _lookup(plan['ram'], '内存', lib);
-  final gpuSpec = _lookup(plan['gpu'], '显卡', lib);
+  final cpuRes = _resolve(plan['cpu'], 'CPU', lib);
+  final mbRes = _resolve(plan['motherboard'], '主板', lib);
+  final ramRes = _resolve(plan['ram'], '内存', lib);
+  final gpuRes = _resolve(plan['gpu'], '显卡', lib);
 
-  // 1) CPU 插槽 vs 主板插槽
-  final cpuSocket = _specValue(cpuSpec, '插槽');
-  final mbSocket = _specValue(mbSpec, '插槽');
+  // 1) CPU 插槽 vs 主板插槽（支持未入库主板的芯片组推导与未入库 CPU 平台推导）
+  final cpuSocket = cpuRes?.socket;
+  final mbSocket = mbRes?.socket;
   if (cpuSocket != null && mbSocket != null && cpuSocket != mbSocket) {
     issues.add(CompatIssue('CPU 是 $cpuSocket，主板是 $mbSocket，插槽不兼容'));
   }
 
-  // 2) 内存类型 vs 主板内存支持
-  final ramType = _memType(_specValue(ramSpec, '类型'));
-  final mbMem = _memType(_specValue(mbSpec, '内存支持'));
-  if (ramType != null && mbMem != null && ramType != mbMem) {
+  // 2) 内存类型 vs 主板内存支持（LGA1700 未写明 D4/D5 时不反推，避免掩盖商家配错）
+  final ramType = ramRes?.ddrGen;
+  final mbMem = mbRes?.ddrGen;
+  if (mbRes != null && mbRes.isDualComboBoard) {
+    issues.add(const CompatIssue('主板含双代内存插槽，DDR4 与 DDR5 不可混插'));
+  } else if (ramType != null && mbMem != null && ramType != mbMem) {
     issues.add(CompatIssue('内存是 $ramType，但主板支持 $mbMem，不兼容'));
   }
 
-  // 3) 电源额定功率 vs 整机功耗（只累加 CPU TDP + 显卡功耗，偏保守）
-  final psuSpec = _lookup(plan['psu'], '电源', lib);
-  final psuPowerRaw = _specValue(psuSpec, '额定功率');
-  final psuPower = psuPowerRaw == null ? null : parseBench(psuPowerRaw);
+  // 3) 电源额定功率 vs 整机功耗（仅采信库内或显式标明的额定瓦数，峰值虚标不冒充额定）
+  final psuRes = _resolve(plan['psu'], '电源', lib);
+  final psuPower = (psuRes != null && (psuRes.isCatalogExact || psuRes.psuWattsExplicit))
+      ? psuRes.psuRatedWatts
+      : null;
   final sysPower = totalPower(plan, lib);
   if (psuPower != null && sysPower != null && psuPower < sysPower) {
     issues.add(CompatIssue(
@@ -44,8 +48,8 @@ List<CompatIssue> checkCompatibility(BuildPlan plan, List<HardwareSpec> lib) {
   }
 
   // 4) CPU 与显卡发行年份差距：超过 10 年提示代差过大，兼容性下降
-  final cpuYear = _year(_specValue(cpuSpec, '发行日期'));
-  final gpuYear = _year(_specValue(gpuSpec, '发行日期'));
+  final cpuYear = cpuRes?.releaseYear;
+  final gpuYear = gpuRes?.releaseYear;
   if (cpuYear != null && gpuYear != null) {
     final gap = (cpuYear - gpuYear).abs();
     if (gap > 10) {
@@ -57,29 +61,11 @@ List<CompatIssue> checkCompatibility(BuildPlan plan, List<HardwareSpec> lib) {
   return issues;
 }
 
-HardwareSpec? _lookup(PlanComponent? comp, String category, List<HardwareSpec> lib) {
+ResolvedHardware? _resolve(
+  PlanComponent? comp,
+  String category,
+  List<HardwareSpec> lib,
+) {
   if (comp == null) return null;
-  return findSpec(category, comp.model, lib);
-}
-
-/// 取某规格条目（如「插槽」「内存支持」「类型」）的值；找不到返回 null
-String? _specValue(HardwareSpec? spec, String label) {
-  if (spec == null) return null;
-  for (final s in spec.specs) {
-    if (s.label == label) return s.value;
-  }
-  return null;
-}
-
-/// 从「DDR5-5600」这类字符串里提取内存代别（DDR4 / DDR5）
-String? _memType(String? value) {
-  if (value == null) return null;
-  return RegExp(r'DDR\d').firstMatch(value)?.group(0);
-}
-
-/// 从「2022」「2022-10」这类发行日期字符串里提取年份；失败返回 null
-int? _year(String? value) {
-  if (value == null) return null;
-  final m = RegExp(r'\d{4}').firstMatch(value);
-  return m == null ? null : int.tryParse(m.group(0)!);
+  return resolveHardware(category, comp.model, lib, brand: comp.brand);
 }

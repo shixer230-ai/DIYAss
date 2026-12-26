@@ -800,14 +800,22 @@ class GlassMoreMenuButton extends StatefulWidget {
     super.key,
     required this.itemsBuilder,
     this.tooltip = '更多',
+    this.icon = Icons.more_vert_rounded,
+    this.iconSize,
     this.iconColor,
     this.width = 188,
+    this.compact = false,
+    this.enabled = true,
   });
 
   final List<GlassMenuAction> Function(BuildContext context) itemsBuilder;
   final String tooltip;
+  final IconData icon;
+  final double? iconSize;
   final Color? iconColor;
   final double width;
+  final bool compact;
+  final bool enabled;
 
   @override
   State<GlassMoreMenuButton> createState() => _GlassMoreMenuButtonState();
@@ -849,12 +857,21 @@ class _GlassMoreMenuButtonState extends State<GlassMoreMenuButton> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final resolvedColor = !widget.enabled
+        ? scheme.onSurfaceVariant.withValues(alpha: 0.4)
+        : (_open ? scheme.primary : widget.iconColor);
     return IconButton(
-      onPressed: _showMenu,
+      onPressed: widget.enabled ? _showMenu : null,
       tooltip: widget.tooltip,
+      padding: widget.compact ? EdgeInsets.zero : null,
+      visualDensity: widget.compact ? VisualDensity.compact : null,
+      constraints: widget.compact
+          ? const BoxConstraints(minWidth: 38, minHeight: 38)
+          : null,
       icon: Icon(
-        Icons.more_vert_rounded,
-        color: _open ? scheme.primary : widget.iconColor,
+        widget.icon,
+        size: widget.iconSize,
+        color: resolvedColor,
       ),
     );
   }

@@ -4,6 +4,7 @@ import '../models/build_plan.dart';
 import '../models/custom_item.dart';
 import '../models/hardware_spec.dart';
 import 'hardware_matcher.dart';
+import 'hardware_resolver.dart';
 
 /// 一个「分析项目」：某品类下的跑分项，或「整机功耗」这类整机指标
 class ValueItem {
@@ -71,20 +72,11 @@ double? valueOf(PlanComponent comp, String benchLabel, List<HardwareSpec> lib) {
   return null;
 }
 
-/// 取配件功耗（W）：CPU 读「默认TDP」，显卡读「功耗」
+/// 取配件功耗（W）：CPU 读「默认TDP」，显卡读「功耗」；统一走解析器防魔改件误套桌面功耗
 double? powerOf(PlanComponent comp, List<HardwareSpec> lib) {
-  final spec = findSpec(comp.category, comp.model, lib);
-  if (spec == null) return null;
-  String? label;
-  if (comp.category == 'CPU') {
-    label = '默认TDP';
-  } else if (comp.category == '显卡') {
-    label = '功耗';
-  }
-  if (label == null) return null;
-  for (final s in spec.specs) {
-    if (s.label == label) return parseBench(s.value);
-  }
+  final resolved = resolveHardware(comp.category, comp.model, lib, brand: comp.brand);
+  if (comp.category == 'CPU') return resolved.cpuTdp;
+  if (comp.category == '显卡') return resolved.gpuWatts;
   return null;
 }
 

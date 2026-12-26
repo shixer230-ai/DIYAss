@@ -145,6 +145,22 @@ class AgentChatStore {
               l.messages.length > existing.messages.length)) {
         byId[l.id] = l;
         toUpload.add(l);
+      } else {
+        // 云端记录更新时，仍保留同消息 ID 下本机已存的图片缩略图路径
+        final localPathsByMsgId = <String, List<String>>{
+          for (final m in l.messages)
+            if (m.imagePaths.isNotEmpty) m.id: m.imagePaths,
+        };
+        if (localPathsByMsgId.isNotEmpty) {
+          final restored = [
+            for (final m in existing.messages)
+              if (m.imagePaths.isEmpty && localPathsByMsgId.containsKey(m.id))
+                m.copyWith(imagePaths: localPathsByMsgId[m.id])
+              else
+                m,
+          ];
+          byId[l.id] = existing.copyWith(messages: restored);
+        }
       }
     }
 
