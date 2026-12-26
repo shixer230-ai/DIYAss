@@ -3,6 +3,7 @@ import 'dart:ui' as ui show ImageFilter;
 import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../agent/agent_chat_models.dart';
 import '../agent/agent_controller.dart';
@@ -61,6 +62,8 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     '降 500 预算',
     '内存换 32G',
     '不要水冷',
+    '显卡可二手',
+    'CPU走散片',
     'CPU 不动',
     '换回上一套',
   ];
@@ -237,8 +240,11 @@ class _BuildAgentPageState extends State<BuildAgentPage>
       library: lib,
       userPrices: userPrices,
       initialQuotes: MarketPriceStore.instance.skuQuotes,
+      initialTrackQuotes: MarketPriceStore.instance.trackQuotes,
       initialRamRates: MarketPriceStore.instance.ramRates,
+      initialMarketIndexes: MarketPriceStore.instance.marketIndexes,
       gateway: widget.gateway,
+      offloadSearch: widget.gateway == null,
     );
     setState(() {
       _library = lib;
@@ -945,6 +951,28 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     );
 
     final showDrawer = _historyOpen || !_historyCtrl.isDismissed;
+    final Widget? cachedDrawer = showDrawer
+        ? RepaintBoundary(
+            child: _AgentHistoryDrawer(
+              threads: _history,
+              activeThreadId: _messages.isEmpty ? null : _session.sessionId,
+              hasActiveMessages: _messages.isNotEmpty,
+              isLoggedIn: AuthService.instance.isLoggedIn,
+              syncing: _syncingHistory,
+              onClose: () => _setHistoryOpen(false),
+              onNewChat: () {
+                _setHistoryOpen(false);
+                _startNewChat();
+              },
+              onSelect: (thread) {
+                _setHistoryOpen(false);
+                _openHistoryThread(thread);
+              },
+              onDelete: (thread) => _deleteHistoryThread(thread),
+              onSync: () => _syncHistoryFromCloud(silent: false),
+            ),
+          )
+        : null;
 
     // 始终保持恒定根子树结构（PopScope → AnimatedBuilder → Stack），避免开关历史抽屉时卸载重建 mainScaffold
     final hasOverlayOpen = _historyOpen || _moreMenuOpen || _tweaksExpanded;
@@ -1006,31 +1034,13 @@ class _BuildAgentPageState extends State<BuildAgentPage>
                     ],
                   ),
                 ),
-                if (showDrawer)
+                if (cachedDrawer != null)
                   Positioned(
                     left: -drawerW * (1.0 - t),
                     top: 0,
                     bottom: 0,
                     width: drawerW,
-                    child: _AgentHistoryDrawer(
-                      threads: _history,
-                      activeThreadId:
-                          _messages.isEmpty ? null : _session.sessionId,
-                      hasActiveMessages: _messages.isNotEmpty,
-                      isLoggedIn: AuthService.instance.isLoggedIn,
-                      syncing: _syncingHistory,
-                      onClose: () => _setHistoryOpen(false),
-                      onNewChat: () {
-                        _setHistoryOpen(false);
-                        _startNewChat();
-                      },
-                      onSelect: (thread) {
-                        _setHistoryOpen(false);
-                        _openHistoryThread(thread);
-                      },
-                      onDelete: (thread) => _deleteHistoryThread(thread),
-                      onSync: () => _syncHistoryFromCloud(silent: false),
-                    ),
+                    child: cachedDrawer,
                   ),
               ],
             ),
@@ -1261,6 +1271,8 @@ class _BuildAgentPageState extends State<BuildAgentPage>
                     child: _activePlanCard(
                       theme,
                       active,
+                      msgIndex: msgIndex,
+                      planIdx: planIdx,
                       previousSnap: previousSnap,
                       heroPrefix: 'agent_m${msgIndex}_p$planIdx',
                     ),
@@ -1290,6 +1302,8 @@ class _BuildAgentPageState extends State<BuildAgentPage>
   Widget _activePlanCard(
     ThemeData theme,
     AgentPlanSnapshot snap, {
+    required int msgIndex,
+    required int planIdx,
     AgentPlanSnapshot? previousSnap,
     required String heroPrefix,
   }) {
@@ -1452,7 +1466,24 @@ class _BuildAgentPageState extends State<BuildAgentPage>
           const Divider(indent: 16, endIndent: 16),
           for (var i = 0; i < parts.length; i++) ...[
             if (i > 0) const Divider(indent: 52, endIndent: 16),
-            _partRow(theme, scheme, parts[i].$1, parts[i].$2),
+            _partRow(
+              theme,
+              scheme,
+              colors,
+              slotKey: parts[i].$1,
+              label: parts[i].$2,
+              comp: parts[i].$3,
+              meta: snap.partMeta[parts[i].$1],
+              onCalibrate: parts[i].$1 == 'cooler'
+                  ? null
+                  : () => _showPriceCalibrationDialog(
+                        msgIndex: msgIndex,
+                        planIdx: planIdx,
+                        slotKey: parts[i].$1,
+                        comp: parts[i].$3,
+                        meta: snap.partMeta[parts[i].$1],
+                      ),
+            ),
           ],
           const Divider(indent: 16, endIndent: 16),
           Padding(
@@ -1952,8 +1983,8 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     );
   }
 
-  List<(String, PlanComponent)> _orderedParts(BuildPlan plan) {
-    final rows = <(String, PlanComponent)>[];
+  List<(String, String, PlanComponent)> _orderedParts(BuildPlan plan) {
+    final rows = <(String, String, PlanComponent)>[];
     const order = [
       ('cpu', 'CPU'),
       ('cooler', '散热'),
@@ -1965,10 +1996,10 @@ class _BuildAgentPageState extends State<BuildAgentPage>
     ];
     for (final (k, label) in order) {
       final c = plan[k];
-      if (c != null) rows.add((label, c));
+      if (c != null) rows.add((k, label, c));
     }
-    for (final s in plan.storages) {
-      rows.add(('硬盘', s));
+    for (var i = 0; i < plan.storages.length; i++) {
+      rows.add((i == 0 ? 'storage' : 'storage:$i', '硬盘', plan.storages[i]));
     }
     return rows;
   }
@@ -1976,11 +2007,78 @@ class _BuildAgentPageState extends State<BuildAgentPage>
   Widget _partRow(
     ThemeData theme,
     ColorScheme scheme,
-    String label,
-    PlanComponent comp,
-  ) {
+    AppColors colors, {
+    required String slotKey,
+    required String label,
+    required PlanComponent comp,
+    AgentPartPriceMeta? meta,
+    VoidCallback? onCalibrate,
+  }) {
     final title =
         comp.brand.isEmpty ? comp.model : '${comp.brand} ${comp.model}';
+    final showTrack = meta != null && meta.track != PriceTrack.newRetail;
+    final freshness = meta?.freshnessLabel ?? '';
+    final showFreshness = freshness.isNotEmpty && freshness != '参考价';
+    final isLocked = freshness == '实价锁定';
+    final isUsedOrWarn = meta != null &&
+        (meta.track == PriceTrack.used ||
+            meta.track == PriceTrack.salvage ||
+            freshness == '旧行情待核');
+    final rangeValid = meta != null &&
+        !isLocked &&
+        meta.lowYuan > 0 &&
+        meta.highYuan > meta.lowYuan &&
+        (showFreshness ||
+            (meta.highYuan - meta.lowYuan) >=
+                math.max(20, (comp.price * 0.06).round()));
+
+    final subtitleParts = <String>[
+      label,
+      if (showTrack) meta.track.label,
+      if (showFreshness) freshness,
+    ];
+    final subtitleColor = isLocked
+        ? scheme.primary
+        : isUsedOrWarn
+            ? colors.warning
+            : scheme.onSurfaceVariant;
+
+    final priceBlock = Column(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '¥${_fmt(comp.price)}',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: comp.isRefPrice ? scheme.onSurfaceVariant : scheme.primary,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+            if (onCalibrate != null) ...[
+              const SizedBox(width: 3),
+              Icon(
+                Icons.edit_outlined,
+                size: 13,
+                color: scheme.onSurfaceVariant.withValues(alpha: 0.52),
+              ),
+            ],
+          ],
+        ),
+        if (rangeValid)
+          Text(
+            '¥${meta.lowYuan}–${meta.highYuan}',
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: scheme.onSurfaceVariant.withValues(alpha: 0.72),
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+      ],
+    );
+
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
       child: Row(
@@ -1992,9 +2090,13 @@ class _BuildAgentPageState extends State<BuildAgentPage>
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  label,
+                  subtitleParts.join('  '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.labelSmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
+                    color: subtitleParts.length > 1
+                        ? subtitleColor
+                        : scheme.onSurfaceVariant,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
@@ -2009,18 +2111,155 @@ class _BuildAgentPageState extends State<BuildAgentPage>
             ),
           ),
           const SizedBox(width: 8),
-          Text(
-            '¥${_fmt(comp.price)}',
-            style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w700,
-              color: comp.isRefPrice ? scheme.onSurfaceVariant : scheme.primary,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
+          if (onCalibrate != null)
+            InkWell(
+              onTap: onCalibrate,
+              borderRadius: BorderRadius.circular(kInnerRadius),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                child: priceBlock,
+              ),
+            )
+          else
+            priceBlock,
           const SizedBox(width: 2),
           CopyModelButton(model: comp.model, brand: comp.brand),
         ],
       ),
+    );
+  }
+
+  String? _resolvePartId(PlanComponent comp, AgentPartPriceMeta? meta) {
+    if (meta != null && meta.partId.isNotEmpty) return meta.partId;
+    for (final s in _library) {
+      if (s.category == comp.category && s.model == comp.model) return s.id;
+    }
+    return null;
+  }
+
+  Future<void> _showPriceCalibrationDialog({
+    required int msgIndex,
+    required int planIdx,
+    required String slotKey,
+    required PlanComponent comp,
+    AgentPartPriceMeta? meta,
+  }) async {
+    final ctrl = _controller;
+    final partId = _resolvePartId(comp, meta);
+    if (ctrl == null || partId == null) return;
+    final targetMsgId = (msgIndex >= 0 && msgIndex < _messages.length)
+        ? _messages[msgIndex].id
+        : null;
+
+    final trackOptions = comp.category == 'CPU'
+        ? const [
+            PriceTrack.newRetail,
+            PriceTrack.tray,
+            PriceTrack.used,
+            PriceTrack.salvage,
+          ]
+        : const [
+            PriceTrack.newRetail,
+            PriceTrack.used,
+            PriceTrack.salvage,
+          ];
+    var initialTrack = meta?.track ?? PriceTrack.newRetail;
+    if (!trackOptions.contains(initialTrack)) {
+      initialTrack = PriceTrack.newRetail;
+    }
+    final canShareCloud = widget.gateway is PriceFeedbackGateway ||
+        (widget.gateway == null && AuthService.instance.isLoggedIn);
+
+    final confirmed = await showDialog<
+        ({double priceYuan, PriceTrack track, bool share})>(
+      context: context,
+      builder: (_) => _PriceCalibrationDialog(
+        title: comp.brand.isEmpty ? comp.model : '${comp.brand} ${comp.model}',
+        initialPriceYuan: comp.price,
+        initialTrack: initialTrack,
+        trackOptions: trackOptions,
+        canShareCloud: canShareCloud,
+      ),
+    );
+    if (confirmed == null || !mounted) return;
+
+    final result = await ctrl.overridePartPrice(
+      partId: partId,
+      track: confirmed.track,
+      priceYuan: confirmed.priceYuan,
+      shareToCommunity: confirmed.share,
+    );
+    if (!mounted) return;
+
+    // 同步刷新当前消息里该方案的配件单价、总价与行情标签（校验消息 ID 防等待期间切换会话误写）
+    final resolvedIdx = targetMsgId == null
+        ? -1
+        : _messages.indexWhere((m) => m.id == targetMsgId);
+    if (resolvedIdx >= 0 && resolvedIdx < _messages.length) {
+      final msg = _messages[resolvedIdx];
+      if (planIdx >= 0 && planIdx < msg.plans.length) {
+        final snap = msg.plans[planIdx];
+        final updatedPrice = confirmed.priceYuan.roundToDouble();
+        final nextComponents = Map<String, PlanComponent>.from(
+          snap.plan.components,
+        );
+        final nextStorages = List<PlanComponent>.from(snap.plan.storages);
+        if (slotKey == 'storage' && nextStorages.isNotEmpty) {
+          nextStorages[0] = nextStorages[0].copyWith(
+            price: updatedPrice,
+            isRefPrice: false,
+          );
+        } else if (slotKey.startsWith('storage:')) {
+          final sIdx = int.tryParse(slotKey.substring(8)) ?? 0;
+          if (sIdx >= 0 && sIdx < nextStorages.length) {
+            nextStorages[sIdx] = nextStorages[sIdx].copyWith(
+              price: updatedPrice,
+              isRefPrice: false,
+            );
+          }
+        } else if (nextComponents.containsKey(slotKey)) {
+          nextComponents[slotKey] = nextComponents[slotKey]!.copyWith(
+            price: updatedPrice,
+            isRefPrice: false,
+          );
+        }
+        final nextPlan = BuildPlan(
+          id: snap.plan.id,
+          name: snap.plan.name,
+          components: nextComponents,
+          storages: nextStorages,
+          customPower: snap.plan.customPower,
+        );
+        final deltaYuan = (updatedPrice - comp.price).round();
+        final nextMid = math.max(0, snap.midTotalYuan + deltaYuan);
+        final nextHigh = math.max(nextMid, snap.highTotalYuan + deltaYuan);
+        final nextMeta = Map<String, AgentPartPriceMeta>.from(snap.partMeta);
+        nextMeta[slotKey] = AgentPartPriceMeta.fromQuote(result.quote);
+        final nextSnap = snap.copyWith(
+          plan: nextPlan,
+          midTotalYuan: nextMid,
+          highTotalYuan: nextHigh,
+          partMeta: nextMeta,
+        );
+        final nextPlans = List<AgentPlanSnapshot>.from(msg.plans);
+        nextPlans[planIdx] = nextSnap;
+
+        setState(() {
+          _radarCache.clear();
+          _messages[resolvedIdx] = msg.copyWith(plans: nextPlans);
+          if (resolvedIdx == _latestPlanMsgIndex &&
+              planIdx == msg.selectedPlanIdx) {
+            _session = _session.withMemory(currentPlan: nextPlan);
+          }
+        });
+        await _persistCurrentThread();
+      }
+    }
+
+    _snack(
+      result.sharedToCloud
+          ? '已按 ¥${confirmed.priceYuan.round()} 锁定现价并匿名分享至行情参考'
+          : '已按 ¥${confirmed.priceYuan.round()} 锁定该配件现价',
     );
   }
 
@@ -2051,8 +2290,15 @@ class _BuildAgentPageState extends State<BuildAgentPage>
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          GlassSurface(
+          GlassFrostedSurface(
             radius: kPillRadius,
+            blurSigma: 20.0,
+            lightAlphaTop: 0.64,
+            lightAlphaBottom: 0.48,
+            darkAlphaTop: 0.56,
+            darkAlphaBottom: 0.42,
+            shadowAlphaLight: 0.07,
+            shadowAlphaDark: 0.28,
             child: Row(
               children: [
                 if (hasPlan)
@@ -2151,6 +2397,215 @@ class _BuildAgentPageState extends State<BuildAgentPage>
   }
 }
 
+/// 独立生命周期的实价校准弹窗，确保 TextEditingController 在退场动画完成后安全释放
+class _PriceCalibrationDialog extends StatefulWidget {
+  const _PriceCalibrationDialog({
+    required this.title,
+    required this.initialPriceYuan,
+    required this.initialTrack,
+    required this.trackOptions,
+    required this.canShareCloud,
+  });
+
+  final String title;
+  final double initialPriceYuan;
+  final PriceTrack initialTrack;
+  final List<PriceTrack> trackOptions;
+  final bool canShareCloud;
+
+  @override
+  State<_PriceCalibrationDialog> createState() => _PriceCalibrationDialogState();
+}
+
+class _PriceCalibrationDialogState extends State<_PriceCalibrationDialog> {
+  late final TextEditingController _priceCtrl;
+  late PriceTrack _selectedTrack;
+  bool _shareToCommunity = false;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _priceCtrl = TextEditingController(
+      text: widget.initialPriceYuan > 0
+          ? widget.initialPriceYuan.round().toString()
+          : '',
+    );
+    _selectedTrack = widget.initialTrack;
+  }
+
+  @override
+  void dispose() {
+    _priceCtrl.dispose();
+    super.dispose();
+  }
+
+  void _confirm() {
+    final parsed = double.tryParse(_priceCtrl.text.trim());
+    if (parsed == null || parsed < 10 || parsed > 200000) {
+      setState(() => _errorText = '请输入有效金额（10–200000 元）');
+      return;
+    }
+    Navigator.pop(
+      context,
+      (
+        priceYuan: parsed,
+        track: _selectedTrack,
+        share: _shareToCommunity,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return AlertDialog(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(kCardRadius),
+      ),
+      title: const Text('校准现价'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              widget.title,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _priceCtrl,
+              autofocus: true,
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              inputFormatters: [
+                FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+              ],
+              onSubmitted: (_) => _confirm(),
+              style: theme.textTheme.headlineSmall?.copyWith(
+                fontWeight: FontWeight.w800,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+              decoration: InputDecoration(
+                prefixText: '¥ ',
+                hintText: '输入你看到的实价',
+                errorText: _errorText,
+                filled: false,
+                border: UnderlineInputBorder(
+                  borderSide: BorderSide(color: scheme.outlineVariant),
+                ),
+                enabledBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: scheme.outlineVariant),
+                ),
+                focusedBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: scheme.primary, width: 1.5),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              '交易成色',
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                for (final t in widget.trackOptions)
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => setState(() => _selectedTrack = t),
+                      borderRadius: BorderRadius.circular(kInnerRadius),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          border: Border(
+                            bottom: BorderSide(
+                              color: _selectedTrack == t
+                                  ? scheme.primary
+                                  : scheme.outlineVariant
+                                      .withValues(alpha: 0.35),
+                              width: _selectedTrack == t ? 2.0 : 0.8,
+                            ),
+                          ),
+                        ),
+                        child: Text(
+                          t == PriceTrack.tray
+                              ? '散片'
+                              : t == PriceTrack.used
+                                  ? '二手'
+                                  : t == PriceTrack.salvage
+                                      ? '拆机'
+                                      : '全新',
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            fontWeight: _selectedTrack == t
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                            color: _selectedTrack == t
+                                ? scheme.primary
+                                : scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            if (widget.canShareCloud) ...[
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '匿名分享至行情参考',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Text(
+                          '仅记录型号与价格，不含个人隐私',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Switch.adaptive(
+                    value: _shareToCommunity,
+                    onChanged: (v) => setState(() => _shareToCommunity = v),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _confirm,
+          child: const Text('应用现价'),
+        ),
+      ],
+    );
+  }
+}
+
 /// 锚定在右上角更多按钮下方的液态玻璃浮层菜单，与全站玻璃质感及展开动效一致
 class _AgentMoreMenuPopover extends StatefulWidget {
   const _AgentMoreMenuPopover({
@@ -2215,10 +2670,28 @@ class _AgentMoreMenuPopoverState extends State<_AgentMoreMenuPopover> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    final blurEnabled = !GlassTransitionScope.isTransitioningOf(context);
+    final scheme = Theme.of(context).colorScheme;
+    final items = <GlassMenuAction>[
+      GlassMenuAction(
+        icon: Icons.auto_awesome_outlined,
+        iconColor: widget.enableAiExplain
+            ? scheme.primary
+            : scheme.onSurfaceVariant,
+        label: 'AI 深度解说',
+        trailing: _glassTogglePill(
+          scheme: scheme,
+          value: widget.enableAiExplain,
+        ),
+        onTap: widget.onToggleExplain,
+      ),
+      if (widget.isLoggedIn)
+        GlassMenuAction(
+          icon: Icons.cloud_sync_outlined,
+          label: widget.syncingHistory ? '同步中…' : '同步云端对话',
+          enabled: !widget.syncingHistory,
+          onTap: widget.onSyncHistory,
+        ),
+    ];
 
     return AnimatedBuilder(
       animation: widget.animation,
@@ -2238,152 +2711,9 @@ class _AgentMoreMenuPopoverState extends State<_AgentMoreMenuPopover> {
           ),
         );
       },
-      child: SizedBox(
+      child: GlassMenuPanel(
         width: 224,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(kCardRadius),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: isDark ? 0.34 : 0.08),
-                blurRadius: 22,
-                offset: const Offset(0, 8),
-              ),
-            ],
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(kCardRadius),
-            child: BackdropFilter(
-              enabled: blurEnabled,
-              filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(kCardRadius),
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [
-                      scheme.surface.withValues(alpha: isDark ? 0.78 : 0.86),
-                      scheme.surface.withValues(alpha: isDark ? 0.64 : 0.74),
-                    ],
-                  ),
-                ),
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(kCardRadius),
-                    border: Border.all(
-                      color: isDark
-                          ? Colors.white.withValues(alpha: 0.16)
-                          : Colors.white.withValues(alpha: 0.82),
-                      width: 0.75,
-                    ),
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      stops: const [0.0, 0.38],
-                      colors: [
-                        Colors.white.withValues(alpha: isDark ? 0.08 : 0.34),
-                        Colors.white.withValues(alpha: 0),
-                      ],
-                    ),
-                  ),
-                  child: Material(
-                    type: MaterialType.transparency,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _menuRow(
-                          theme: theme,
-                          scheme: scheme,
-                          icon: Icons.auto_awesome_outlined,
-                          iconColor: widget.enableAiExplain
-                              ? scheme.primary
-                              : scheme.onSurfaceVariant,
-                          label: 'AI 深度解说',
-                          trailing: _glassTogglePill(
-                            scheme: scheme,
-                            value: widget.enableAiExplain,
-                          ),
-                          onTap: widget.onToggleExplain,
-                        ),
-                        if (widget.isLoggedIn) ...[
-                          Divider(
-                            height: 0.5,
-                            thickness: 0.5,
-                            indent: 14,
-                            endIndent: 14,
-                            color: scheme.outlineVariant.withValues(alpha: 0.36),
-                          ),
-                          _menuRow(
-                            theme: theme,
-                            scheme: scheme,
-                            icon: Icons.cloud_sync_outlined,
-                            iconColor: widget.syncingHistory
-                                ? scheme.onSurfaceVariant.withValues(alpha: 0.45)
-                                : scheme.onSurfaceVariant,
-                            label: widget.syncingHistory ? '同步中…' : '同步云端对话',
-                            enabled: !widget.syncingHistory,
-                            onTap: widget.onSyncHistory,
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _menuRow({
-    required ThemeData theme,
-    required ColorScheme scheme,
-    required IconData icon,
-    required Color iconColor,
-    required String label,
-    Widget? trailing,
-    bool enabled = true,
-    required VoidCallback onTap,
-  }) {
-    return GlassPressFeedback(
-      clipRadius: kCardRadius,
-      child: InkWell(
-        splashFactory: NoSplash.splashFactory,
-        highlightColor: Colors.transparent,
-        onTap: enabled ? onTap : null,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 48),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
-            child: Row(
-              children: [
-                Icon(icon, size: 18, color: iconColor),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w500,
-                      color: enabled
-                          ? scheme.onSurface
-                          : scheme.onSurfaceVariant.withValues(alpha: 0.5),
-                    ),
-                  ),
-                ),
-                if (trailing != null) ...[
-                  const SizedBox(width: 10),
-                  trailing,
-                ],
-              ],
-            ),
-          ),
-        ),
+        items: items,
       ),
     );
   }
@@ -2483,72 +2813,6 @@ class _QuickTweaksPopoverState extends State<_QuickTweaksPopover> {
     final scheme = theme.colorScheme;
     final rowCount = (widget.commands.length + 1) ~/ 2;
 
-    return AnimatedBuilder(
-      animation: widget.animation,
-      builder: (context, _) {
-        final t = _motion.value.clamp(0.0, 1.0);
-        final scale = lerpDouble(0.86, 1.0, t)!;
-        final dy = lerpDouble(10.0, 0.0, t)!;
-        return Opacity(
-          opacity: _fade.value.clamp(0.0, 1.0),
-          child: Transform.translate(
-            offset: Offset(0, dy),
-            child: Transform.scale(
-              alignment: Alignment.bottomLeft,
-              scale: scale,
-              child: SizedBox(
-                width: 236,
-                child: GlassSurface(
-                  radius: kCardRadius,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (var r = 0; r < rowCount; r++) ...[
-                        if (r > 0)
-                          Divider(
-                            height: 0.5,
-                            thickness: 0.5,
-                            indent: 14,
-                            endIndent: 14,
-                            color: scheme.outlineVariant.withValues(alpha: 0.36),
-                          ),
-                        _animatedRow(
-                          theme,
-                          scheme,
-                          rowIndex: r,
-                          totalRows: rowCount,
-                          left: widget.commands[r * 2],
-                          right: r * 2 + 1 < widget.commands.length
-                              ? widget.commands[r * 2 + 1]
-                              : null,
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _animatedRow(
-    ThemeData theme,
-    ColorScheme scheme, {
-    required int rowIndex,
-    required int totalRows,
-    required String left,
-    String? right,
-  }) {
-    // 从靠近底部按钮的那一行依次向上漾开，呼应左下角展开方向
-    final orderFromBottom = (totalRows - 1 - rowIndex).clamp(0, 6);
-    final start = (0.08 + orderFromBottom * 0.06).clamp(0.0, 0.5);
-    final end = (start + 0.55).clamp(0.4, 1.0);
-    final rowT = Interval(start, end, curve: Curves.easeOutCubic)
-        .transform(widget.animation.value);
-
     Widget cell(String cmd) => Expanded(
           child: Material(
             type: MaterialType.transparency,
@@ -2572,24 +2836,96 @@ class _QuickTweaksPopoverState extends State<_QuickTweaksPopover> {
           ),
         );
 
-    return Opacity(
-      opacity: rowT.clamp(0.0, 1.0),
-      child: Transform.translate(
-        offset: Offset(0, lerpDouble(5.0, 0.0, rowT)!),
-        child: Row(
+    final staticRows = <Widget>[
+      for (var r = 0; r < rowCount; r++)
+        Row(
           children: [
-            cell(left),
-            if (right != null) ...[
+            cell(widget.commands[r * 2]),
+            if (r * 2 + 1 < widget.commands.length) ...[
               Container(
                 width: 0.5,
                 height: 16,
                 color: scheme.outlineVariant.withValues(alpha: 0.36),
               ),
-              cell(right),
+              cell(widget.commands[r * 2 + 1]),
+            ],
+          ],
+        ),
+    ];
+
+    final panel = SizedBox(
+      width: 236,
+      child: GlassFrostedSurface(
+        radius: kCardRadius,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var r = 0; r < rowCount; r++) ...[
+              if (r > 0)
+                Divider(
+                  height: 0.5,
+                  thickness: 0.5,
+                  indent: 14,
+                  endIndent: 14,
+                  color: scheme.outlineVariant.withValues(alpha: 0.36),
+                ),
+              _animatedRow(
+                rowIndex: r,
+                totalRows: rowCount,
+                child: staticRows[r],
+              ),
             ],
           ],
         ),
       ),
+    );
+
+    return AnimatedBuilder(
+      animation: widget.animation,
+      child: panel,
+      builder: (context, child) {
+        final t = _motion.value.clamp(0.0, 1.0);
+        final scale = lerpDouble(0.86, 1.0, t)!;
+        final dy = lerpDouble(10.0, 0.0, t)!;
+        return Opacity(
+          opacity: _fade.value.clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset(0, dy),
+            child: Transform.scale(
+              alignment: Alignment.bottomLeft,
+              scale: scale,
+              child: child,
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _animatedRow({
+    required int rowIndex,
+    required int totalRows,
+    required Widget child,
+  }) {
+    // 从靠近底部按钮的那一行依次向上漾开，呼应左下角展开方向
+    final orderFromBottom = (totalRows - 1 - rowIndex).clamp(0, 6);
+    final start = (0.08 + orderFromBottom * 0.06).clamp(0.0, 0.5);
+    final end = (start + 0.55).clamp(0.4, 1.0);
+    final curve = Interval(start, end, curve: Curves.easeOutCubic);
+
+    return AnimatedBuilder(
+      animation: widget.animation,
+      child: child,
+      builder: (context, staticChild) {
+        final rowT = curve.transform(widget.animation.value);
+        return Opacity(
+          opacity: rowT.clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset(0, lerpDouble(5.0, 0.0, rowT)!),
+            child: staticChild,
+          ),
+        );
+      },
     );
   }
 }
@@ -2622,88 +2958,102 @@ class _AgentThinkingViewState extends State<_AgentThinkingView>
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
 
-    return Padding(
-      padding: const EdgeInsets.only(top: 4, bottom: 20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              SizedBox(
-                width: 28,
-                height: 28,
-                child: AnimatedBuilder(
-                  animation: _ctrl,
-                  builder: (context, _) => CustomPaint(
+    return RepaintBoundary(
+      child: Padding(
+        padding: const EdgeInsets.only(top: 4, bottom: 20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                SizedBox(
+                  width: 28,
+                  height: 28,
+                  child: CustomPaint(
                     painter: _RadarAuraPainter(
-                      phase: _ctrl.value,
+                      animation: _ctrl,
                       primary: scheme.primary,
                       tertiary: scheme.tertiary,
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 260),
-                  switchInCurve: kGlassMotionCurve,
-                  child: Align(
-                    key: ValueKey(widget.stageText),
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      widget.stageText,
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w600,
-                        color: scheme.onSurface,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 260),
+                    switchInCurve: kGlassMotionCurve,
+                    child: Align(
+                      key: ValueKey(widget.stageText),
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        widget.stageText,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          AnimatedBuilder(
-            animation: _ctrl,
-            builder: (context, _) => _LiquidShimmerLines(
-              phase: _ctrl.value,
-              scheme: scheme,
+              ],
             ),
-          ),
-        ],
+            const SizedBox(height: 12),
+            AnimatedBuilder(
+              animation: _ctrl,
+              builder: (context, _) => _LiquidShimmerLines(
+                phase: _ctrl.value,
+                scheme: scheme,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
-/// 六维呼吸脉冲光环画笔：外圈轻转六边形 + 内圈波纹多边形 + 中心柔光
+/// 六维呼吸脉冲光环画笔：外圈轻转六边形 + 内圈波纹多边形 + 中心柔光（由 repaint 驱动，复用 Paint）
 class _RadarAuraPainter extends CustomPainter {
   _RadarAuraPainter({
-    required this.phase,
+    required this.animation,
     required this.primary,
     required this.tertiary,
-  });
+  }) : super(repaint: animation) {
+    _outerPaint
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0
+      ..color = primary.withValues(alpha: 0.30);
+    _innerStrokePaint
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.4
+      ..strokeJoin = StrokeJoin.round
+      ..color = primary;
+    _corePaint.color = primary;
+  }
 
-  final double phase;
+  static const MaskFilter _glowBlur = MaskFilter.blur(BlurStyle.normal, 5);
+
+  final Animation<double> animation;
   final Color primary;
   final Color tertiary;
 
+  final Paint _glowPaint = Paint()..maskFilter = _glowBlur;
+  final Paint _outerPaint = Paint();
+  final Paint _innerFillPaint = Paint();
+  final Paint _innerStrokePaint = Paint();
+  final Paint _corePaint = Paint();
+
   @override
   void paint(Canvas canvas, Size size) {
+    final phase = animation.value;
     final center = Offset(size.width / 2, size.height / 2);
     final maxR = math.min(size.width, size.height) / 2;
     final angleShift = phase * 2 * math.pi;
     final breathe = 0.5 + 0.5 * math.sin(angleShift);
 
     // 底层柔光晕
-    canvas.drawCircle(
-      center,
-      maxR * (0.78 + 0.16 * breathe),
-      Paint()
-        ..color = primary.withValues(alpha: 0.10 + 0.08 * breathe)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5),
-    );
+    _glowPaint.color = primary.withValues(alpha: 0.10 + 0.08 * breathe);
+    canvas.drawCircle(center, maxR * (0.78 + 0.16 * breathe), _glowPaint);
 
     // 外圈六边细线随相位缓转
     final outerPath = Path();
@@ -2714,13 +3064,7 @@ class _RadarAuraPainter extends CustomPainter {
       i == 0 ? outerPath.moveTo(p.dx, p.dy) : outerPath.lineTo(p.dx, p.dy);
     }
     outerPath.close();
-    canvas.drawPath(
-      outerPath,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.0
-        ..color = primary.withValues(alpha: 0.30),
-    );
+    canvas.drawPath(outerPath, _outerPaint);
 
     // 内圈六维波纹轮廓：六个顶点按相位错峰呼吸，直观呼应六维验算
     final innerPath = Path();
@@ -2732,25 +3076,19 @@ class _RadarAuraPainter extends CustomPainter {
       i == 0 ? innerPath.moveTo(p.dx, p.dy) : innerPath.lineTo(p.dx, p.dy);
     }
     innerPath.close();
-    canvas.drawPath(
-      innerPath,
-      Paint()..color = Color.lerp(primary, tertiary, breathe)!.withValues(alpha: 0.28),
-    );
-    canvas.drawPath(
-      innerPath,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.4
-        ..strokeJoin = StrokeJoin.round
-        ..color = primary,
-    );
+    _innerFillPaint.color =
+        Color.lerp(primary, tertiary, breathe)!.withValues(alpha: 0.28);
+    canvas.drawPath(innerPath, _innerFillPaint);
+    canvas.drawPath(innerPath, _innerStrokePaint);
 
-    canvas.drawCircle(center, 2.2, Paint()..color = primary);
+    canvas.drawCircle(center, 2.2, _corePaint);
   }
 
   @override
   bool shouldRepaint(covariant _RadarAuraPainter old) =>
-      old.phase != phase || old.primary != primary || old.tertiary != tertiary;
+      old.animation != animation ||
+      old.primary != primary ||
+      old.tertiary != tertiary;
 }
 
 /// 三条柔和流光骨架线：替代原生滑动进度条，预告即将落位的配置正文
@@ -3093,7 +3431,9 @@ class _StreamingReplyState extends State<_StreamingReply>
   static const double _tailChars = 3.0;
 
   late List<String> _mainUnits;
+  late List<int> _mainUnitEnds;
   late List<String> _tradeUnits;
+  late List<int> _tradeUnitEnds;
   late final AnimationController _ctrl;
   int _lastProgressMark = 0;
   bool _notifiedDone = false;
@@ -3125,11 +3465,25 @@ class _StreamingReplyState extends State<_StreamingReply>
     }
   }
 
+  static List<int> _buildUnitEnds(List<String> units) {
+    final ends = List<int>.filled(units.length + 1, 0);
+    var acc = 0;
+    for (var i = 0; i < units.length; i++) {
+      acc += units[i].length;
+      ends[i + 1] = acc;
+    }
+    return ends;
+  }
+
   void _syncUnits() {
     _mainUnits = widget.text.characters.toList(growable: false);
+    _mainUnitEnds = _buildUnitEnds(_mainUnits);
     _tradeUnits = widget.tradeNote.isEmpty
         ? const <String>[]
         : widget.tradeNote.characters.toList(growable: false);
+    _tradeUnitEnds = _tradeUnits.isEmpty
+        ? const <int>[0]
+        : _buildUnitEnds(_tradeUnits);
   }
 
   @override
@@ -3191,6 +3545,7 @@ class _StreamingReplyState extends State<_StreamingReply>
   Widget _buildStreamParagraph({
     required String fullText,
     required List<String> units,
+    required List<int> unitEnds,
     required double localCursor,
     required TextStyle resolvedStyle,
   }) {
@@ -3202,7 +3557,7 @@ class _StreamingReplyState extends State<_StreamingReply>
     final tipEnd = localCursor.ceil().clamp(solid, units.length);
     final baseColor = resolvedStyle.color!;
     final spans = <InlineSpan>[
-      if (solid > 0) TextSpan(text: units.sublist(0, solid).join()),
+      if (solid > 0) TextSpan(text: fullText.substring(0, unitEnds[solid])),
       for (var i = solid; i < tipEnd; i++)
         TextSpan(
           text: units[i],
@@ -3258,6 +3613,7 @@ class _StreamingReplyState extends State<_StreamingReply>
             _buildStreamParagraph(
               fullText: widget.text,
               units: _mainUnits,
+              unitEnds: _mainUnitEnds,
               localCursor: cursor,
               resolvedStyle: mainStyle,
             ),
@@ -3266,6 +3622,7 @@ class _StreamingReplyState extends State<_StreamingReply>
               _buildStreamParagraph(
                 fullText: widget.tradeNote,
                 units: _tradeUnits,
+                unitEnds: _tradeUnitEnds,
                 localCursor: tradeCursor,
                 resolvedStyle: tradeStyle,
               ),

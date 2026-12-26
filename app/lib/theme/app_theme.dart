@@ -1,5 +1,7 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_bottom_navbar_plus/liquid_glass_bottom_navbar_plus.dart';
 
@@ -128,10 +130,13 @@ class ProgressiveEdgeBlur extends StatefulWidget {
     super.key,
     required this.direction,
     this.maxRadius = 10.0,
+    this.watchKeyboard = false,
   });
 
   final ProgressiveBlurDirection direction;
   final double maxRadius;
+  /// 仅当模糊带会随键盘弹出上下位移时订阅 viewInsets，避免顶部栏与固定底栏在键盘动画每帧无谓重建
+  final bool watchKeyboard;
 
   static const String shaderAsset = 'shaders/progressive_blur.frag';
 
@@ -147,6 +152,14 @@ class _ProgressiveEdgeBlurState extends State<ProgressiveEdgeBlur> {
   bool _failed = false;
   Rect? _globalRect;
   bool _syncScheduled = false;
+  bool _wasThrottled = false;
+  Size? _lastScreen;
+  Size? _lastBoxSize;
+  double? _lastViewInsetBottom;
+  double? _lastBandTop;
+  double? _lastBandBottom;
+  double? _lastDir;
+  double? _lastRadiusNorm;
 
   static bool get _supportsShaderFilter =>
       _shaderFilterSupported ??= _probeShaderFilter();
@@ -162,7 +175,20 @@ class _ProgressiveEdgeBlurState extends State<ProgressiveEdgeBlur> {
   @override
   void initState() {
     super.initState();
-    if (_supportsShaderFilter) _load();
+    if (_supportsShaderFilter) {
+      _load();
+      _scheduleSyncRect();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ProgressiveEdgeBlur oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.direction != widget.direction ||
+        oldWidget.maxRadius != widget.maxRadius ||
+        oldWidget.watchKeyboard != widget.watchKeyboard) {
+      _scheduleSyncRect();
+    }
   }
 
   Future<void> _load() async {
@@ -172,6 +198,7 @@ class _ProgressiveEdgeBlurState extends State<ProgressiveEdgeBlur> {
       final program = await _programFuture!;
       if (!mounted) return;
       setState(() => _shader = program.fragmentShader());
+      _scheduleSyncRect();
     } catch (_) {
       if (!mounted) return;
       setState(() => _failed = true);
@@ -184,11 +211,19 @@ class _ProgressiveEdgeBlurState extends State<ProgressiveEdgeBlur> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _syncScheduled = false;
       if (!mounted) return;
+      // 转场运动期祖先存在位移/缩放，不锁存中间帧坐标，等转场结束回到稳态后再测真实屏坐标
+      final transitioning = context
+              .getInheritedWidgetOfExactType<GlassTransitionScope>()
+              ?.notifier
+              ?.value ??
+          false;
+      if (transitioning) return;
       final ro = context.findRenderObject();
       if (ro is! RenderBox || !ro.hasSize) return;
-      final origin = ro.localToGlobal(Offset.zero);
-      final rect = origin & ro.size;
-      if (rect.isFinite && rect != _globalRect) {
+      final topLeft = ro.localToGlobal(Offset.zero);
+      final bottomRight = ro.localToGlobal(ro.size.bottomRight(Offset.zero));
+      final rect = Rect.fromPoints(topLeft, bottomRight);
+      if (rect.isFinite && rect.height > 0 && rect != _globalRect) {
         setState(() => _globalRect = rect);
       }
     });
@@ -203,48 +238,79 @@ class _ProgressiveEdgeBlurState extends State<ProgressiveEdgeBlur> {
   @override
   Widget build(BuildContext context) {
     final throttled = GlassTransitionScope.isTransitioningOf(context);
-    // 订阅键盘高度变化，确保底部输入框随键盘抬升/收起时渐进模糊带坐标同步更新
-    MediaQuery.viewInsetsOf(context);
+    final justSettled = _wasThrottled && !throttled;
+    _wasThrottled = throttled;
+    final insetBottom = widget.watchKeyboard
+        ? MediaQuery.viewInsetsOf(context).bottom
+        : 0.0;
     if (!_supportsShaderFilter || _failed) {
       return const SizedBox.shrink();
     }
-    _scheduleSyncRect();
+    final screen = MediaQuery.sizeOf(context);
+    final metricsChanged =
+        _lastScreen != screen || _lastViewInsetBottom != insetBottom;
+    if (metricsChanged) {
+      _lastScreen = screen;
+      _lastViewInsetBottom = insetBottom;
+    }
+    if (!throttled && (_globalRect == null || justSettled || metricsChanged)) {
+      _scheduleSyncRect();
+    }
     final shader = _shader;
     if (shader == null) return const SizedBox.shrink();
 
-    final screen = MediaQuery.sizeOf(context);
-    final sx = screen.width > 0 ? screen.width : 1.0;
-    final sy = screen.height > 0 ? screen.height : 1.0;
-    final rect = _globalRect;
-    final double bandTop;
-    final double bandBottom;
-    if (rect != null && rect.height > 0) {
-      bandTop = (rect.top / sy).clamp(0.0, 1.0);
-      bandBottom = (rect.bottom / sy).clamp(0.0, 1.0);
-    } else if (widget.direction == ProgressiveBlurDirection.top) {
-      bandTop = 0.0;
-      bandBottom = (112.0 / sy).clamp(0.0, 1.0);
-    } else {
-      bandTop = (1.0 - 112.0 / sy).clamp(0.0, 1.0);
-      bandBottom = 1.0;
-    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final boxSize = constraints.biggest;
+        if (boxSize.isFinite && boxSize != _lastBoxSize) {
+          _lastBoxSize = boxSize;
+          if (!throttled) _scheduleSyncRect();
+        }
 
-    // 0..1 为引擎填充的 uSize，从索引 2 开始按 GLSL 声明顺序写入
-    shader
-      ..setFloat(2, bandTop)
-      ..setFloat(3, bandBottom)
-      ..setFloat(
-        4,
-        widget.direction == ProgressiveBlurDirection.top ? 0.0 : 1.0,
-      )
-      ..setFloat(5, widget.maxRadius / sx);
+        final sx = screen.width > 0 ? screen.width : 1.0;
+        final sy = screen.height > 0 ? screen.height : 1.0;
+        final fallbackH =
+            (boxSize.isFinite && boxSize.height > 0) ? boxSize.height : 112.0;
+        final rect = _globalRect;
+        final double bandTop;
+        final double bandBottom;
+        if (rect != null && rect.height > 0) {
+          bandTop = (rect.top / sy).clamp(0.0, 1.0);
+          bandBottom = (rect.bottom / sy).clamp(0.0, 1.0);
+        } else if (widget.direction == ProgressiveBlurDirection.top) {
+          bandTop = 0.0;
+          bandBottom = (fallbackH / sy).clamp(0.0, 1.0);
+        } else {
+          bandTop = (1.0 - fallbackH / sy).clamp(0.0, 1.0);
+          bandBottom = 1.0;
+        }
 
-    return ClipRect(
-      child: BackdropFilter(
-        enabled: !throttled,
-        filter: ui.ImageFilter.shader(shader),
-        child: const SizedBox.expand(),
-      ),
+        final dir = widget.direction == ProgressiveBlurDirection.top ? 0.0 : 1.0;
+        final radiusNorm = widget.maxRadius / sx;
+        if (_lastBandTop != bandTop ||
+            _lastBandBottom != bandBottom ||
+            _lastDir != dir ||
+            _lastRadiusNorm != radiusNorm) {
+          // 0..1 为引擎填充的 uSize，从索引 2 开始按 GLSL 声明顺序写入
+          shader
+            ..setFloat(2, bandTop)
+            ..setFloat(3, bandBottom)
+            ..setFloat(4, dir)
+            ..setFloat(5, radiusNorm);
+          _lastBandTop = bandTop;
+          _lastBandBottom = bandBottom;
+          _lastDir = dir;
+          _lastRadiusNorm = radiusNorm;
+        }
+
+        return ClipRect(
+          child: BackdropFilter(
+            enabled: !throttled,
+            filter: ui.ImageFilter.shader(shader),
+            child: const SizedBox.expand(),
+          ),
+        );
+      },
     );
   }
 }
@@ -494,6 +560,477 @@ class GlassField extends StatelessWidget {
   @override
   Widget build(BuildContext context) =>
       GlassSurface(radius: radius, child: child);
+}
+
+/// 浮层专用真实磨砂液态玻璃容器：BackdropFilter 模糊 + 斜向半透明渐变 + 镜面细边 + 顶部柔光
+/// 仅用于固定浮层、菜单与悬浮输入胶囊，禁止放进滚动列表；路由转场期自动停用实时模糊以保流畅
+class GlassFrostedSurface extends StatelessWidget {
+  const GlassFrostedSurface({
+    super.key,
+    required this.child,
+    this.radius = kCardRadius,
+    this.blurSigma = 18.0,
+    this.lightAlphaTop = 0.86,
+    this.lightAlphaBottom = 0.74,
+    this.darkAlphaTop = 0.78,
+    this.darkAlphaBottom = 0.64,
+    this.shadowAlphaLight = 0.08,
+    this.shadowAlphaDark = 0.34,
+    this.padding,
+  });
+
+  final Widget child;
+  final double radius;
+  final double blurSigma;
+  final double lightAlphaTop;
+  final double lightAlphaBottom;
+  final double darkAlphaTop;
+  final double darkAlphaBottom;
+  final double shadowAlphaLight;
+  final double shadowAlphaDark;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final blurEnabled = !GlassTransitionScope.isTransitioningOf(context);
+    final body =
+        padding == null ? child : Padding(padding: padding!, child: child);
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(
+              alpha: isDark ? shadowAlphaDark : shadowAlphaLight,
+            ),
+            blurRadius: 22,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: BackdropFilter(
+          enabled: blurEnabled,
+          filter: ui.ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(radius),
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  scheme.surface.withValues(
+                    alpha: isDark ? darkAlphaTop : lightAlphaTop,
+                  ),
+                  scheme.surface.withValues(
+                    alpha: isDark ? darkAlphaBottom : lightAlphaBottom,
+                  ),
+                ],
+              ),
+            ),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(radius),
+                border: Border.all(
+                  color: isDark
+                      ? Colors.white.withValues(alpha: 0.16)
+                      : Colors.white.withValues(alpha: 0.82),
+                  width: 0.75,
+                ),
+                // 终点必须用透明白而非 Colors.transparent，避免渐变中段出现灰杠
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  stops: const [0.0, 0.38],
+                  colors: [
+                    Colors.white.withValues(alpha: isDark ? 0.08 : 0.34),
+                    Colors.white.withValues(alpha: 0),
+                  ],
+                ),
+              ),
+              child: body,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 液态玻璃三点菜单的单个操作项
+class GlassMenuAction {
+  const GlassMenuAction({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.iconColor,
+    this.trailing,
+    this.enabled = true,
+    this.isDestructive = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final Color? iconColor;
+  final Widget? trailing;
+  final bool enabled;
+  final bool isDestructive;
+}
+
+/// 全站统一的液态玻璃浮层菜单面板（与 AI 装机右上角菜单样式、行高、分隔线、按压高光一致）
+class GlassMenuPanel extends StatelessWidget {
+  const GlassMenuPanel({
+    super.key,
+    required this.items,
+    this.width = 188,
+    this.onItemTriggered,
+  });
+
+  final List<GlassMenuAction> items;
+  final double width;
+
+  /// 若提供则替代直接调用 item.onTap（供弹窗路由先收起再回调）
+  final ValueChanged<GlassMenuAction>? onItemTriggered;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final danger = context.appColors.danger;
+
+    return SizedBox(
+      width: width,
+      child: GlassFrostedSurface(
+        radius: kCardRadius,
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < items.length; i++) ...[
+                if (i > 0)
+                  Divider(
+                    height: 0.5,
+                    thickness: 0.5,
+                    indent: 14,
+                    endIndent: 14,
+                    color: scheme.outlineVariant.withValues(alpha: 0.36),
+                  ),
+                _buildRow(theme, scheme, danger, items[i]),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRow(
+    ThemeData theme,
+    ColorScheme scheme,
+    Color danger,
+    GlassMenuAction item,
+  ) {
+    final resolvedIconColor = !item.enabled
+        ? scheme.onSurfaceVariant.withValues(alpha: 0.45)
+        : item.iconColor ??
+            (item.isDestructive ? danger : scheme.onSurfaceVariant);
+    final resolvedTextColor = !item.enabled
+        ? scheme.onSurfaceVariant.withValues(alpha: 0.5)
+        : item.isDestructive
+            ? danger
+            : scheme.onSurface;
+
+    return GlassPressFeedback(
+      clipRadius: kCardRadius,
+      child: InkWell(
+        splashFactory: NoSplash.splashFactory,
+        highlightColor: Colors.transparent,
+        onTap: item.enabled
+            ? () {
+                if (onItemTriggered != null) {
+                  onItemTriggered!(item);
+                } else {
+                  item.onTap();
+                }
+              }
+            : null,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 48),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
+            child: Row(
+              children: [
+                Icon(item.icon, size: 18, color: resolvedIconColor),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    item.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w500,
+                      color: resolvedTextColor,
+                    ),
+                  ),
+                ),
+                if (item.trailing != null) ...[
+                  const SizedBox(width: 10),
+                  item.trailing!,
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 全站统一的三点更多按钮：点击在按钮附近弹出液态玻璃浮层菜单，靠近屏底时自动向上展开
+class GlassMoreMenuButton extends StatefulWidget {
+  const GlassMoreMenuButton({
+    super.key,
+    required this.itemsBuilder,
+    this.tooltip = '更多',
+    this.iconColor,
+    this.width = 188,
+  });
+
+  final List<GlassMenuAction> Function(BuildContext context) itemsBuilder;
+  final String tooltip;
+  final Color? iconColor;
+  final double width;
+
+  @override
+  State<GlassMoreMenuButton> createState() => _GlassMoreMenuButtonState();
+}
+
+class _GlassMoreMenuButtonState extends State<GlassMoreMenuButton> {
+  bool _open = false;
+
+  Future<void> _showMenu() async {
+    if (_open) return;
+    final items = widget.itemsBuilder(context);
+    if (items.isEmpty) return;
+
+    FocusScope.of(context).unfocus();
+    final render = context.findRenderObject();
+    final nav = Navigator.of(context);
+    final overlayRender = nav.overlay?.context.findRenderObject();
+    if (render is! RenderBox || !render.hasSize) return;
+    final anchorTopLeft = render.localToGlobal(
+      Offset.zero,
+      ancestor: overlayRender is RenderBox ? overlayRender : null,
+    );
+    final anchorRect = anchorTopLeft & render.size;
+
+    setState(() => _open = true);
+    final picked = await nav.push<GlassMenuAction>(
+      _GlassMenuRoute(
+        anchorRect: anchorRect,
+        items: items,
+        width: widget.width,
+        barrierLabel: widget.tooltip,
+      ),
+    );
+    if (!mounted) return;
+    setState(() => _open = false);
+    picked?.onTap();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return IconButton(
+      onPressed: _showMenu,
+      tooltip: widget.tooltip,
+      icon: Icon(
+        Icons.more_vert_rounded,
+        color: _open ? scheme.primary : widget.iconColor,
+      ),
+    );
+  }
+}
+
+class _GlassMenuRoute extends PopupRoute<GlassMenuAction> {
+  _GlassMenuRoute({
+    required this.anchorRect,
+    required this.items,
+    required this.width,
+    required this.barrierLabel,
+  });
+
+  final Rect anchorRect;
+  final List<GlassMenuAction> items;
+  final double width;
+
+  @override
+  final String barrierLabel;
+
+  @override
+  Color? get barrierColor => Colors.transparent;
+
+  @override
+  bool get barrierDismissible => true;
+
+  @override
+  Duration get transitionDuration => const Duration(milliseconds: 240);
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 160);
+
+  @override
+  Widget buildPage(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) {
+    final mq = MediaQuery.of(context);
+    final screen = mq.size;
+    const hMargin = 12.0;
+    final topGuard = mq.padding.top + 8.0;
+    final bottomGuard =
+        (mq.padding.bottom > mq.viewPadding.bottom
+                ? mq.padding.bottom
+                : mq.viewPadding.bottom) +
+            mq.viewInsets.bottom +
+            20.0;
+    final availW = math.max(120.0, screen.width - hMargin * 2);
+    final menuW = availW.clamp(120.0, math.max(120.0, width)).toDouble();
+    final maxLeft = math.max(hMargin, screen.width - menuW - hMargin);
+    final left = (anchorRect.right - menuW).clamp(hMargin, maxLeft).toDouble();
+    final estimatedH = items.length * 48.0 + (items.length - 1) * 0.5 + 8.0;
+    final spaceBelow = screen.height - anchorRect.bottom - bottomGuard;
+    final spaceAbove = anchorRect.top - topGuard;
+    final openAbove = spaceBelow < estimatedH + 36.0 && spaceAbove > spaceBelow;
+    final topCeiling = math.max(topGuard, screen.height);
+    final bottomCeiling = math.max(bottomGuard, screen.height);
+    final maxTop = (screen.height - estimatedH - bottomGuard)
+        .clamp(topGuard, topCeiling)
+        .toDouble();
+    final maxBottom = (screen.height - estimatedH - topGuard)
+        .clamp(bottomGuard, bottomCeiling)
+        .toDouble();
+    final top = openAbove
+        ? null
+        : (anchorRect.bottom + 2.0).clamp(topGuard, maxTop).toDouble();
+    final bottom = openAbove
+        ? (screen.height - anchorRect.top + 2.0)
+            .clamp(bottomGuard, maxBottom)
+            .toDouble()
+        : null;
+
+    return Stack(
+      children: [
+        Positioned(
+          left: left,
+          top: top,
+          bottom: bottom,
+          width: menuW,
+          child: _GlassMenuPopoverTransition(
+            animation: animation,
+            openAbove: openAbove,
+            child: GlassMenuPanel(
+              items: items,
+              width: menuW,
+              onItemTriggered: (action) => Navigator.of(context).pop(action),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _GlassMenuPopoverTransition extends StatefulWidget {
+  const _GlassMenuPopoverTransition({
+    required this.animation,
+    required this.openAbove,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final bool openAbove;
+  final Widget child;
+
+  @override
+  State<_GlassMenuPopoverTransition> createState() =>
+      _GlassMenuPopoverTransitionState();
+}
+
+class _GlassMenuPopoverTransitionState
+    extends State<_GlassMenuPopoverTransition> {
+  late CurvedAnimation _motion;
+  late CurvedAnimation _fade;
+
+  @override
+  void initState() {
+    super.initState();
+    _bind();
+  }
+
+  void _bind() {
+    _motion = CurvedAnimation(
+      parent: widget.animation,
+      curve: kGlassMotionCurve,
+      reverseCurve: kGlassReverseCurve,
+    );
+    _fade = CurvedAnimation(
+      parent: widget.animation,
+      curve: const Interval(0.0, 0.55, curve: Curves.easeOut),
+      reverseCurve: const Interval(0.25, 1.0, curve: Curves.easeIn),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _GlassMenuPopoverTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _motion.dispose();
+      _fade.dispose();
+      _bind();
+    }
+  }
+
+  @override
+  void dispose() {
+    _motion.dispose();
+    _fade.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: widget.animation,
+      child: widget.child,
+      builder: (context, child) {
+        final t = _motion.value.clamp(0.0, 1.0);
+        final scale = ui.lerpDouble(0.86, 1.0, t)!;
+        final dy = ui.lerpDouble(widget.openAbove ? 8.0 : -8.0, 0.0, t)!;
+        return Opacity(
+          opacity: _fade.value.clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset(0, dy),
+            child: Transform.scale(
+              alignment:
+                  widget.openAbove ? Alignment.bottomRight : Alignment.topRight,
+              scale: scale,
+              child: child,
+            ),
+          ),
+        );
+      },
+    );
+  }
 }
 
 /// 液态玻璃选项弹窗的单个条目
@@ -1097,107 +1634,167 @@ class GlassPressFeedback extends StatefulWidget {
   State<GlassPressFeedback> createState() => _GlassPressFeedbackState();
 }
 
-class _GlassPressFeedbackState extends State<GlassPressFeedback> {
-  bool _pressed = false;
-  Offset? _pos;
+class _GlassPressFeedbackState extends State<GlassPressFeedback>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+  late final CurvedAnimation _curved;
+  final ValueNotifier<Offset?> _pos = ValueNotifier<Offset?>(null);
+  bool _overlayMounted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 120),
+    )..addStatusListener(_onStatus);
+    _curved = CurvedAnimation(parent: _ctrl, curve: Curves.easeOut);
+  }
+
+  void _onStatus(AnimationStatus status) {
+    if (status == AnimationStatus.dismissed && _overlayMounted && mounted) {
+      _pos.value = null;
+      setState(() => _overlayMounted = false);
+    }
+  }
+
+  void _onPointerDown(PointerDownEvent e) {
+    _pos.value = e.localPosition;
+    if (!_overlayMounted) {
+      setState(() => _overlayMounted = true);
+    }
+    _ctrl.forward();
+  }
+
+  void _onPointerMove(PointerMoveEvent e) {
+    // 仅更新 ValueNotifier 驱动 CustomPainter.repaint，移动全程零 setState / 零子树重建
+    if (_overlayMounted) {
+      _pos.value = e.localPosition;
+    }
+  }
+
+  void _onPointerEnd(PointerEvent _) {
+    if (_ctrl.status != AnimationStatus.dismissed &&
+        _ctrl.status != AnimationStatus.reverse) {
+      _ctrl.reverse();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.removeStatusListener(_onStatus);
+    _curved.dispose();
+    _ctrl.dispose();
+    _pos.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    const duration = Duration(milliseconds: 120);
-    return Listener(
-      onPointerDown: (e) => setState(() {
-        _pressed = true;
-        _pos = e.localPosition;
-      }),
-      onPointerMove: (e) => setState(() => _pos = e.localPosition),
-      onPointerUp: (_) => setState(() => _pressed = false),
-      onPointerCancel: (_) => setState(() => _pressed = false),
-      child: AnimatedScale(
-        scale: _pressed ? widget.scale : 1.0,
-        duration: duration,
-        curve: Curves.easeOut,
-        child: Stack(
-          fit: StackFit.passthrough,
-          children: [
-            widget.child,
-            if (_pos != null)
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: Padding(
-                    padding: widget.clipInsets,
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(widget.clipRadius),
-                      child: TweenAnimationBuilder<double>(
-                        tween: Tween(begin: 0, end: _pressed ? 1.0 : 0.0),
-                        duration: duration,
-                        curve: Curves.easeOut,
-                        builder: (context, t, _) {
-                          return CustomPaint(
-                            painter: _SpotlightPainter(
-                              center: _pos! -
-                                  Offset(
-                                    widget.clipInsets.left,
-                                    widget.clipInsets.top,
-                                  ),
-                              radius: widget.spotlightRadius,
-                              intensity: t,
-                              color: widget.spotlightColor,
-                              maxIntensity: widget.spotlightIntensity,
-                            ),
-                          );
-                        },
+    final content = Stack(
+      fit: StackFit.passthrough,
+      children: [
+        widget.child,
+        if (_overlayMounted)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: Padding(
+                padding: widget.clipInsets,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(widget.clipRadius),
+                  child: CustomPaint(
+                    painter: _SpotlightPainter(
+                      position: _pos,
+                      intensity: _curved,
+                      clipOffset: Offset(
+                        widget.clipInsets.left,
+                        widget.clipInsets.top,
                       ),
+                      radius: widget.spotlightRadius,
+                      color: widget.spotlightColor,
+                      maxIntensity: widget.spotlightIntensity,
                     ),
                   ),
                 ),
               ),
-          ],
-        ),
+            ),
+          ),
+      ],
+    );
+
+    return Listener(
+      onPointerDown: _onPointerDown,
+      onPointerMove: _onPointerMove,
+      onPointerUp: _onPointerEnd,
+      onPointerCancel: _onPointerEnd,
+      child: AnimatedBuilder(
+        animation: _curved,
+        child: content,
+        builder: (context, child) {
+          final s = 1.0 + (widget.scale - 1.0) * _curved.value;
+          return Transform.scale(scale: s, child: child);
+        },
       ),
     );
   }
 }
 
-/// 跟随手指的径向高光，用 plus 混合叠加
+/// 跟随手指的径向高光，通过 CustomPainter.repaint 零重建绘制并复用 Paint
 class _SpotlightPainter extends CustomPainter {
   _SpotlightPainter({
-    required this.center,
-    required this.radius,
+    required this.position,
     required this.intensity,
+    required this.clipOffset,
+    required this.radius,
     required this.color,
     required this.maxIntensity,
-  });
+  }) : super(repaint: Listenable.merge([position, intensity]));
 
-  final Offset center;
+  final ValueListenable<Offset?> position;
+  final Animation<double> intensity;
+  final Offset clipOffset;
   final double radius;
-  final double intensity;
   final Color color;
   final double maxIntensity;
+  final Paint _paint = Paint()..blendMode = BlendMode.plus;
+  double? _lastShaderT;
+  ui.Shader? _cachedShader;
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (intensity <= 0) return;
-    final shader = ui.Gradient.radial(
-      center,
-      radius,
-      [
-        color.withValues(alpha: maxIntensity * intensity),
-        color.withValues(alpha: maxIntensity * 0.4 * intensity),
-        color.withValues(alpha: 0),
-      ],
-      [0.0, 0.45, 1.0],
+    final pos = position.value;
+    final t = intensity.value;
+    if (pos == null || t <= 0) return;
+    final center = pos - clipOffset;
+    if (_cachedShader == null || _lastShaderT != t) {
+      _lastShaderT = t;
+      _cachedShader = ui.Gradient.radial(
+        Offset.zero,
+        radius,
+        [
+          color.withValues(alpha: maxIntensity * t),
+          color.withValues(alpha: maxIntensity * 0.4 * t),
+          color.withValues(alpha: 0),
+        ],
+        const [0.0, 0.45, 1.0],
+      );
+      _paint.shader = _cachedShader;
+    }
+    canvas.save();
+    canvas.translate(center.dx, center.dy);
+    canvas.drawRect(
+      Rect.fromLTWH(-center.dx, -center.dy, size.width, size.height),
+      _paint,
     );
-    final paint = Paint()
-      ..shader = shader
-      ..blendMode = BlendMode.plus;
-    canvas.drawRect(Offset.zero & size, paint);
+    canvas.restore();
   }
 
   @override
   bool shouldRepaint(covariant _SpotlightPainter old) =>
-      old.center != center ||
-      old.radius != radius ||
+      old.position != position ||
       old.intensity != intensity ||
+      old.clipOffset != clipOffset ||
+      old.radius != radius ||
       old.color != color ||
       old.maxIntensity != maxIntensity;
 }

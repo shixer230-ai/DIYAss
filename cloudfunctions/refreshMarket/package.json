@@ -1,0 +1,9 @@
+{
+  "name": "refreshMarket",
+  "version": "1.0.0",
+  "description": "DIYAss 定时锚点行情预热与全品类大盘指数云函数（每日 3 轮，0 用户 Token 共享缓存）",
+  "main": "index.js",
+  "dependencies": {
+    "@cloudbase/node-sdk": "^2.9.0"
+  }
+}

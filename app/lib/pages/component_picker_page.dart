@@ -39,6 +39,7 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
   final _searchController = TextEditingController();
   List<HardwareItem> _items = [];
   List<HardwareSpec> _library = [];
+  HardwareSearchIndex? _librarySearchIndex;
   List<HardwareSpec> _cachedMatching = const [];
   List<({String brand, List<HardwareSpec> specs})> _cachedOtherSections =
       const [];
@@ -78,10 +79,10 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
   }
 
   List<HardwareSpec> get _visibleLibrary {
-    final list = (_searching
-            ? _library.where((s) => hardwareMatches(s, _query))
-            : _library)
-        .toList();
+    final list = _searching
+        ? (_librarySearchIndex?.search(_query) ??
+            _library.where((s) => hardwareMatches(s, _query)).toList())
+        : List<HardwareSpec>.of(_library);
     final socket = widget.preferredSocket;
     if (socket != null) {
       // 插槽匹配 CPU 的型号排在前面（搜索结果里同样优先）
@@ -122,6 +123,7 @@ class _ComponentPickerPageState extends State<ComponentPickerPage> {
     setState(() {
       _items = items;
       _library = library;
+      _librarySearchIndex = HardwareSearchIndex(library);
       _cachedMatching = matching;
       _cachedOtherSections = _specBrandSections(others);
       _cachedItemSections = _itemBrandSections(items);

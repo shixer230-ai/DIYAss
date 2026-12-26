@@ -50,19 +50,17 @@ class _ListPlanPageState extends State<ListPlanPage>
 
   @override
   Widget build(BuildContext context) {
-    final mq = MediaQuery.of(context);
-    final topClearance = mq.padding.top + kGlassSegmentedHeight;
+    final topClearance =
+        MediaQuery.paddingOf(context).top + kGlassSegmentedHeight;
     return Scaffold(
       // 不在容器壳层随键盘重排两个 Tab，交由当前活跃子页单独避让键盘
       resizeToAvoidBottomInset: false,
       body: Stack(
         fit: StackFit.expand,
         children: [
-          // 注入顶部分段条占位 padding：列表和详情都能顺滑滚到半透明模糊分段条后方
-          MediaQuery(
-            data: mq.copyWith(
-              padding: mq.padding.copyWith(top: topClearance),
-            ),
+          // 将 MediaQuery 顶部占位覆盖隔离在子视图内，避免键盘动画期间无谓重建顶部液态玻璃分段条
+          _TopClearanceScope(
+            topClearance: topClearance,
             child: TabBarView(
               controller: _tab,
               physics: const NeverScrollableScrollPhysics(),
@@ -95,6 +93,27 @@ class _ListPlanPageState extends State<ListPlanPage>
           ),
         ],
       ),
+    );
+  }
+}
+
+class _TopClearanceScope extends StatelessWidget {
+  const _TopClearanceScope({
+    required this.topClearance,
+    required this.child,
+  });
+
+  final double topClearance;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    return MediaQuery(
+      data: mq.copyWith(
+        padding: mq.padding.copyWith(top: topClearance),
+      ),
+      child: child,
     );
   }
 }

@@ -23,6 +23,23 @@ class PlanComponent {
     this.isRefPrice = false,
   });
 
+  PlanComponent copyWith({
+    String? category,
+    String? brand,
+    String? model,
+    double? price,
+    String? platform,
+    bool? isRefPrice,
+  }) =>
+      PlanComponent(
+        category: category ?? this.category,
+        brand: brand ?? this.brand,
+        model: model ?? this.model,
+        price: price ?? this.price,
+        platform: platform ?? this.platform,
+        isRefPrice: isRefPrice ?? this.isRefPrice,
+      );
+
   factory PlanComponent.fromJson(Map<String, dynamic> json) {
     return PlanComponent(
       category: asString(json['category']),

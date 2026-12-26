@@ -44,6 +44,7 @@ class RankedPlan {
     required this.hasUnknownPrice,
     required this.label,
     required this.warnings,
+    this.partMeta = const {},
   });
 
   final String planKey;
@@ -77,6 +78,7 @@ class RankedPlan {
   final bool hasUnknownPrice;
   final String label;
   final List<String> warnings;
+  final Map<String, AgentPartPriceMeta> partMeta;
 
   double get midTotalYuan => midTotalFen / 100.0;
   double get highTotalYuan => highTotalFen / 100.0;
@@ -122,6 +124,7 @@ class RankedPlan {
         hasUnknownPrice: hasUnknownPrice,
         label: newLabel,
         warnings: warnings,
+        partMeta: partMeta,
       );
 }
 
@@ -187,10 +190,20 @@ class PlanRanker {
     var weightedConf = (cooler.preset.midYuan * 100) * 0.50;
     var hasEstimated = false;
     var hasUnknown = false;
+    var hasUsedOrSalvageTrack = false;
+    final partMeta = <String, AgentPartPriceMeta>{};
+    final slotQuotes = <String, PriceQuote>{};
 
     for (final (slot, part) in parts) {
-      if (req.own.contains(slot)) continue; // 用户已有配件不计采购金额
-      final q = priceEngine.quoteOf(part.id);
+      final q = priceEngine.quoteFor(
+        part.id,
+        allowedTracks: req.allowedTracksForSlot(slot),
+      );
+      slotQuotes[slot] = q;
+      if (req.own.contains(slot)) {
+        partMeta[slot] = AgentPartPriceMeta.fromQuote(q, owned: true);
+        continue; // 用户已有配件不计采购金额
+      }
       if (!q.isKnown) {
         hasUnknown = true;
       } else {
@@ -199,6 +212,10 @@ class PlanRanker {
         highFen += q.highFen;
         weightedConf += q.midFen * q.confidence;
         if (q.estimated) hasEstimated = true;
+        if (q.track == PriceTrack.used || q.track == PriceTrack.salvage) {
+          hasUsedOrSalvageTrack = true;
+        }
+        partMeta[slot] = AgentPartPriceMeta.fromQuote(q);
       }
     }
 
@@ -378,8 +395,18 @@ class PlanRanker {
     }
 
     // 判定可行等级 A > B > C > D > F
-    final cpuQ = priceEngine.quoteOf(cpu.id);
-    final gpuQ = gpu == null ? null : priceEngine.quoteOf(gpu.id);
+    final cpuQ = slotQuotes['cpu'] ??
+        priceEngine.quoteFor(
+          cpu.id,
+          allowedTracks: req.allowedTracksForSlot('cpu'),
+        );
+    final gpuQ = gpu == null
+        ? null
+        : (slotQuotes['gpu'] ??
+            priceEngine.quoteFor(
+              gpu.id,
+              allowedTracks: req.allowedTracksForSlot('gpu'),
+            ));
     final coreReady = (req.own.contains('cpu') || cpuQ.isCoreReady) &&
         (gpu == null || req.own.contains('gpu') || gpuQ!.isCoreReady);
     final coreEstimated = (!req.own.contains('cpu') && cpuQ.estimated) ||
@@ -403,6 +430,10 @@ class PlanRanker {
     } else if (grade == FeasibilityGrade.b && capFen > 0 && highFen > capFen) {
       warnings.add('按近期上沿报价约 ¥${(highFen / 100).round()}，价格波动可能略超预算');
     }
+    if (hasUsedOrSalvageTrack &&
+        !warnings.any((w) => w.contains('二手') || w.contains('拆机'))) {
+      warnings.add('含二手或拆机行情参考件，采购前建议核实成色与保修');
+    }
 
     final plan = assembleBuildPlan(
       name: _suggestPlanName(req, midFen ~/ 100),
@@ -416,6 +447,7 @@ class PlanRanker {
       cooler: cooler,
       priceEngine: priceEngine,
       ownedSlots: req.own,
+      req: req,
     );
     final capFocus = analyzeRadarFocus(radar.capAxes);
     final focus = capFocus.highlights.isNotEmpty
@@ -454,6 +486,7 @@ class PlanRanker {
       hasUnknownPrice: hasUnknown,
       label: '综合推荐',
       warnings: warnings.toSet().toList(),
+      partMeta: partMeta,
     );
   }
 
@@ -711,9 +744,13 @@ BuildPlan assembleBuildPlan({
   required CoolerSelection cooler,
   required PriceEngine priceEngine,
   Set<String> ownedSlots = const {},
+  AgentRequest? req,
 }) {
   PlanComponent make(String slot, IndexedPart p) {
-    final q = priceEngine.quoteOf(p.id);
+    final q = priceEngine.quoteFor(
+      p.id,
+      allowedTracks: req?.allowedTracksForSlot(slot),
+    );
     final owned = ownedSlots.contains(slot);
     return PlanComponent(
       category: p.category,

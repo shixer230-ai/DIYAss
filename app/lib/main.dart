@@ -2,6 +2,8 @@
 // 设计与创作：CreativeDesign ZkeRurQwQ / 蓝色大肥鱼Accomplish / 哈基米极其猫
 // 版权署名，请勿盗用
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'cloud/auth_service.dart';
@@ -14,15 +16,25 @@ import 'utils/notification_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 首帧前仅等待本地主题初始化，避免深浅色与壁纸闪烁；其余服务放进首帧后并发初始化
   await ThemeController.instance.init();
-  await MarketPriceStore.instance.init();
-  // 初始化本地通知（感谢捐赠等系统消息）
-  await NotificationService.instance.init();
+  runApp(const DiyAssApp());
+  unawaited(_initDeferredServices());
+}
+
+Future<void> _initDeferredServices() async {
+  await Future.wait([
+    MarketPriceStore.instance.init(),
+    NotificationService.instance.init(),
+    _initCloudAndAuth(),
+  ]);
+}
+
+Future<void> _initCloudAndAuth() async {
   // 初始化云开发（失败不阻塞启动，未就绪/未登录时再提示）
   await CloudApp.init();
-  // 恢复云端登录会话（token 未过期则自动登录）
+  // 恢复云端登录会话（先从本地缓存秒显 donator，再后台静默刷新）
   await AuthService.instance.restore();
-  runApp(const DiyAssApp());
 }
 
 class DiyAssApp extends StatelessWidget {

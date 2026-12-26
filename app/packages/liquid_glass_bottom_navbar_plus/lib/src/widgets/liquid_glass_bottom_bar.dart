@@ -454,14 +454,16 @@ class _LiquidGlassBottomBarState extends State<LiquidGlassBottomBar>
                 explicitChildNodes: true,
                 child: LayoutBuilder(
                   builder: (context, constraints) {
-                    return AnimatedBuilder(
+                    // 动静分离：外层玻璃壳（GlassFieldLayer + 着色器 uniform）仅在 minimize 形变或尺寸变更时重建，
+                    // 内部胶囊滑动、按压放大与搜索切换在独立 AnimatedBuilder 内更新，零外框重建开销
+                    final innerContent = AnimatedBuilder(
                       animation: Listenable.merge([
                         _pill,
                         _minimize,
                         _search,
                         _press,
                       ]),
-                      builder: (context, _) => _buildBar(
+                      builder: (context, _) => _buildBarLayers(
                         constraints: constraints,
                         animatedIndex: _pill.value,
                         pillVelocity: _pill.velocity,
@@ -469,6 +471,16 @@ class _LiquidGlassBottomBarState extends State<LiquidGlassBottomBar>
                         searchT: _search.value,
                         theme: theme,
                         a11y: a11y,
+                      ),
+                    );
+                    return AnimatedBuilder(
+                      animation: _minimize,
+                      child: innerContent,
+                      builder: (context, child) => _buildGlassShell(
+                        constraints: constraints,
+                        minimizeT: _minimize.value,
+                        a11y: a11y,
+                        child: child!,
                       ),
                     );
                   },
@@ -481,14 +493,11 @@ class _LiquidGlassBottomBarState extends State<LiquidGlassBottomBar>
     );
   }
 
-  Widget _buildBar({
+  Widget _buildGlassShell({
     required BoxConstraints constraints,
-    required double animatedIndex,
-    required double pillVelocity,
     required double minimizeT,
-    required double searchT,
-    required LiquidGlassBarTheme theme,
     required ResolvedA11y a11y,
+    required Widget child,
   }) {
     final fullWidth = constraints.maxWidth;
     final fullSize = Size(fullWidth, widget.height);
@@ -506,6 +515,37 @@ class _LiquidGlassBottomBarState extends State<LiquidGlassBottomBar>
     final field = GlassField(
       shapes: [GlassShape.roundedRect(Offset.zero & effSize, radius)],
       blend: widget.settings.blend,
+    );
+
+    return Align(
+      alignment: Alignment.center,
+      child: SizedBox.fromSize(
+        size: effSize,
+        child: GlassFieldLayer(
+          borderRadius: borderRadius,
+          field: field,
+          settings: widget.settings,
+          a11y: a11y,
+          child: child,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBarLayers({
+    required BoxConstraints constraints,
+    required double animatedIndex,
+    required double pillVelocity,
+    required double minimizeT,
+    required double searchT,
+    required LiquidGlassBarTheme theme,
+    required ResolvedA11y a11y,
+  }) {
+    final fullWidth = constraints.maxWidth;
+    final fullSize = Size(fullWidth, widget.height);
+    final layout = BarLayoutModel(
+      size: fullSize,
+      itemCount: widget.items.length,
     );
 
     final searchClamp = searchT.clamp(0.0, 1.0);
@@ -642,18 +682,6 @@ class _LiquidGlassBottomBarState extends State<LiquidGlassBottomBar>
       );
     }
 
-    return Align(
-      alignment: Alignment.center,
-      child: SizedBox.fromSize(
-        size: effSize,
-        child: GlassFieldLayer(
-          borderRadius: borderRadius,
-          field: field,
-          settings: widget.settings,
-          a11y: a11y,
-          child: Stack(fit: StackFit.expand, children: layers),
-        ),
-      ),
-    );
+    return Stack(fit: StackFit.expand, children: layers);
   }
 }

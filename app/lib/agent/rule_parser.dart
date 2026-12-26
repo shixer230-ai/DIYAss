@@ -390,6 +390,7 @@ class LocalRuleParser {
     final addPref = <String>[];
     final addBan = <String>[];
     final addLock = <String>[];
+    final trackOverrides = <String, List<String>>{};
     final useScores = <String, double>{};
 
     for (var idx = 0; idx < clauses.length; idx++) {
@@ -424,6 +425,7 @@ class LocalRuleParser {
         addPref: addPref,
         addBan: addBan,
         addLock: addLock,
+        trackOverrides: trackOverrides,
         useScores: useScores,
       );
       if (!ok) return null; // 任一片段无法严格解析，整句交 LLM
@@ -457,7 +459,8 @@ class LocalRuleParser {
         weights == null &&
         goal == null &&
         setFields.isEmpty &&
-        addSets.isEmpty) {
+        addSets.isEmpty &&
+        trackOverrides.isEmpty) {
       return null;
     }
 
@@ -469,6 +472,7 @@ class LocalRuleParser {
       goal: goal,
       setFields: setFields,
       addSets: addSets,
+      trackOverrides: trackOverrides,
       metaPrefix: metaPrefix,
     );
   }
@@ -486,6 +490,7 @@ class LocalRuleParser {
     required List<String> addPref,
     required List<String> addBan,
     required List<String> addLock,
+    required Map<String, List<String>> trackOverrides,
     required Map<String, double> useScores,
   }) {
     final s = raw.replaceAll(RegExp(r'\s+'), '');
@@ -686,8 +691,48 @@ class LocalRuleParser {
       addBan.add('aio');
       return true;
     }
-    if (RegExp(r'^(?:也)?(?:不要|别用|拒绝|不用)二手$|^(?:只要|要|必须)全新$').hasMatch(s)) {
+    if (RegExp(r'^(?:也)?(?:不要|别用|拒绝|不用)二手$|^(?:只要|要|必须|全|全部|纯)全新(?:不要二手)?$').hasMatch(s)) {
       addBan.add('used');
+      return true;
+    }
+    // ===== 5a. 成色/渠道四轨口语直通（0-Token 识别二手显卡、CPU 散片等）=====
+    if (RegExp(r'^(?:显卡|GPU)(?:可以|可|允许|接受|能)(?:收|买|用|走)?二手$', caseSensitive: false)
+        .hasMatch(s)) {
+      trackOverrides['gpu'] = const ['new', 'used'];
+      return true;
+    }
+    if (RegExp(r'^(?:显卡|GPU)(?:只要|只收|走|买|用|收|换)二手$|^(?:收|买)(?:一张|张|块)?二手(?:显卡|GPU)$',
+            caseSensitive: false)
+        .hasMatch(s)) {
+      trackOverrides['gpu'] = const ['used'];
+      return true;
+    }
+    if (RegExp(r'^(?:CPU|处理器)?(?:只要|只买)散片(?:CPU)?$',
+            caseSensitive: false)
+        .hasMatch(s)) {
+      trackOverrides['cpu'] = const ['tray'];
+      return true;
+    }
+    if (RegExp(r'^(?:CPU|处理器)?(?:走|用|买|换|要)散片$|^(?:CPU|处理器)?(?:散片也行|散片也可以|可以散片|接受散片|能用散片)$',
+            caseSensitive: false)
+        .hasMatch(s)) {
+      trackOverrides['cpu'] = const ['tray', 'new'];
+      return true;
+    }
+    if (RegExp(r'^(?:CPU|处理器)(?:只要|要|必须)盒装$', caseSensitive: false).hasMatch(s)) {
+      trackOverrides['cpu'] = const ['new'];
+      return true;
+    }
+    if (RegExp(r'^(?:可以|接受|允许|能)(?:收|用)?二手$').hasMatch(s)) {
+      trackOverrides['gpu'] = const ['new', 'used'];
+      trackOverrides['cpu'] = const ['new', 'tray', 'used'];
+      return true;
+    }
+    if (RegExp(r'^(?:全|全部|整套)?(?:收|走|买)二手$').hasMatch(s)) {
+      trackOverrides['gpu'] = const ['used', 'salvage'];
+      trackOverrides['cpu'] = const ['used', 'tray', 'salvage'];
+      trackOverrides['motherboard'] = const ['used', 'salvage', 'new'];
+      trackOverrides['ram'] = const ['used', 'salvage', 'new'];
       return true;
     }
     if (RegExp(r'^(?:静音|静音一点|安静|安静一点|低噪音|静音优先)$').hasMatch(s)) {

@@ -75,6 +75,7 @@ class _BuildPlanPageState extends State<BuildPlanPage>
 
   // 云同步防连点
   bool _syncing = false;
+  bool _wasLoggedIn = false;
 
   // 上传到云方案的防连点
   bool _publishing = false;
@@ -113,6 +114,8 @@ class _BuildPlanPageState extends State<BuildPlanPage>
   @override
   void initState() {
     super.initState();
+    _wasLoggedIn = AuthService.instance.isLoggedIn;
+    AuthService.instance.addListener(_onAuthChanged);
     _detailCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 340),
@@ -125,8 +128,17 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     _load();
   }
 
+  void _onAuthChanged() {
+    final loggedIn = AuthService.instance.isLoggedIn;
+    if (loggedIn && !_wasLoggedIn && !_loading) {
+      _autoSyncFromCloud();
+    }
+    _wasLoggedIn = loggedIn;
+  }
+
   @override
   void dispose() {
+    AuthService.instance.removeListener(_onAuthChanged);
     _detailCtrl.dispose();
     super.dispose();
   }
@@ -886,22 +898,21 @@ class _BuildPlanPageState extends State<BuildPlanPage>
             ),
             title: _planTitle(context, plan),
             actions: [
-              PopupMenuButton<String>(
+              GlassMoreMenuButton(
                 tooltip: '更多',
-                onSelected: (v) {
-                  if (v == 'publish') _publishPlan(plan);
-                  if (v == 'clear') _clearAll();
-                },
-                itemBuilder: (_) => [
-                  PopupMenuItem(
-                    value: 'publish',
+                itemsBuilder: (_) => [
+                  GlassMenuAction(
+                    icon: Icons.cloud_upload_outlined,
+                    label: _publishing ? '上传中…' : '上传到云方案',
                     enabled: !_publishing,
-                    child: const Text('上传到云方案'),
+                    onTap: () => _publishPlan(plan),
                   ),
                   if (plan.components.isNotEmpty || plan.storages.isNotEmpty)
-                    const PopupMenuItem(
-                      value: 'clear',
-                      child: Text('清空方案'),
+                    GlassMenuAction(
+                      icon: Icons.delete_sweep_outlined,
+                      label: '清空方案',
+                      isDestructive: true,
+                      onTap: _clearAll,
                     ),
                 ],
               ),
@@ -1326,20 +1337,23 @@ class _BuildPlanPageState extends State<BuildPlanPage>
                   fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
-              PopupMenuButton<String>(
+              GlassMoreMenuButton(
                 tooltip: '更多',
-                onSelected: (v) {
-                  if (v == 'rename') _rename(plan);
-                  if (v == 'delete') _delete(plan);
-                },
-                itemBuilder: (_) => const [
-                  PopupMenuItem(value: 'rename', child: Text('重命名')),
-                  PopupMenuItem(value: 'delete', child: Text('删除')),
+                iconColor: theme.colorScheme.onSurfaceVariant,
+                width: 168,
+                itemsBuilder: (_) => [
+                  GlassMenuAction(
+                    icon: Icons.drive_file_rename_outline_rounded,
+                    label: '重命名',
+                    onTap: () => _rename(plan),
+                  ),
+                  GlassMenuAction(
+                    icon: Icons.delete_outline_rounded,
+                    label: '删除',
+                    isDestructive: true,
+                    onTap: () => _delete(plan),
+                  ),
                 ],
-                icon: Icon(
-                  Icons.more_vert,
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
               ),
             ],
           ),

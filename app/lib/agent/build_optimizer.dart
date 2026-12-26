@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import '../analysis/hardware_matcher.dart';
 import '../analysis/radar_axis.dart';
 import '../models/hardware_spec.dart';
 import 'agent_models.dart';
@@ -94,7 +95,11 @@ class OptimizerOutput {
 
 /// 预索引的硬件库（构造一次可跨多轮搜索与追问复用）
 class CatalogIndex {
-  CatalogIndex(this.library) {
+  CatalogIndex(List<HardwareSpec> rawLibrary)
+      : library = matchIndexOf(rawLibrary) != null
+            ? rawLibrary
+            : List<HardwareSpec>.unmodifiable(rawLibrary) {
+    matchIndex = registerImmutableMatchIndex(library);
     final all = [for (final s in library) IndexedPart(s)];
     byId = {for (final p in all) p.id: p};
     cpus = all.where((p) => p.category == 'CPU').toList();
@@ -107,6 +112,7 @@ class CatalogIndex {
   }
 
   final List<HardwareSpec> library;
+  late final HardwareMatchIndex matchIndex;
   late final Map<String, IndexedPart> byId;
   late final List<IndexedPart> cpus;
   late final List<IndexedPart> gpus;
@@ -147,17 +153,31 @@ class BuildOptimizer {
         ? math.min(reqMaxBudgetYuan, maxMidTotalYuan.toDouble())
         : reqMaxBudgetYuan;
 
-    // 探索池：收集满足硬约束但缺价（unknown）的高潜力 CPU/GPU，避免饿死
+    // 探索池：收集满足硬约束但缺价（含缺二手/散片轨）的高潜力 CPU/GPU，避免饿死
     final explorationIds = <String>[];
+    PriceQuote slotQuote(String slot, IndexedPart p) => prices.quoteFor(
+          p.id,
+          allowedTracks: req.allowedTracksForSlot(slot),
+        );
 
     // ---- 1) CPU 候选 ----
+    final cpuTracks = req.allowedTracksForSlot('cpu');
+    final wantCpuAltTrack = cpuTracks != null &&
+        (cpuTracks.contains(PriceTrack.tray) || cpuTracks.contains(PriceTrack.used));
     final validCpus = <IndexedPart>[];
+    final missingCpus = <IndexedPart>[];
     for (final c in index.cpus) {
-      if (!req.allowSalvage && c.isSalvage) continue;
+      if (!req.allowsSalvageForSlot('cpu') && c.isSalvage) continue;
       if (!_cpuPassesHardFilter(c, req, lockedPartIds)) continue;
-      final q = prices.quoteOf(c.id);
+      final q = slotQuote('cpu', c);
       if (!q.isKnown && !req.own.contains('cpu')) {
-        if ((c.releaseYear ?? 0) >= 2023 && explorationIds.length < 4) {
+        if (wantCpuAltTrack) {
+          final baseQ = prices.quoteOf(c.id);
+          if ((c.releaseYear ?? 0) >= 2021 &&
+              (!baseQ.isKnown || baseQ.midYuan * 0.85 <= maxBudgetYuan * 0.78)) {
+            missingCpus.add(c);
+          }
+        } else if ((c.releaseYear ?? 0) >= 2023 && explorationIds.length < 4) {
           explorationIds.add(c.id);
         }
         continue;
@@ -168,10 +188,16 @@ class BuildOptimizer {
       }
       validCpus.add(c);
     }
+    if (missingCpus.isNotEmpty) {
+      missingCpus.sort((a, b) => _cpuHeuristic(b, req).compareTo(_cpuHeuristic(a, req)));
+      for (final c in missingCpus.take(4)) {
+        if (!explorationIds.contains(c.id)) explorationIds.add(c.id);
+      }
+    }
     final cpus = _pickDiverseParts(
       validCpus,
       limit: config.cpuTopK,
-      prices: prices,
+      quoteOf: (p) => slotQuote('cpu', p),
       guideYuan: cpuGuide,
       perfOf: (p) => _cpuHeuristic(p, req),
       mustKeepIds: {
@@ -184,13 +210,23 @@ class BuildOptimizer {
     // ---- 2) GPU 候选 ----
     final gpus = <IndexedPart>[];
     if (!req.isOfficeIgpu) {
+      final gpuTracks = req.allowedTracksForSlot('gpu');
+      final wantGpuUsedTrack =
+          gpuTracks != null && gpuTracks.contains(PriceTrack.used);
       final validGpus = <IndexedPart>[];
+      final missingGpus = <IndexedPart>[];
       for (final g in index.gpus) {
-        if (!req.allowSalvage && g.isSalvage) continue;
+        if (!req.allowsSalvageForSlot('gpu') && g.isSalvage) continue;
         if (!_gpuPassesHardFilter(g, req, lockedPartIds)) continue;
-        final q = prices.quoteOf(g.id);
+        final q = slotQuote('gpu', g);
         if (!q.isKnown && !req.own.contains('gpu')) {
-          if ((g.releaseYear ?? 0) >= 2024 && explorationIds.length < 8) {
+          if (wantGpuUsedTrack) {
+            final baseQ = prices.quoteOf(g.id);
+            if ((g.releaseYear ?? 0) >= 2020 &&
+                (!baseQ.isKnown || baseQ.midYuan * 0.72 <= maxBudgetYuan * 0.85)) {
+              missingGpus.add(g);
+            }
+          } else if ((g.releaseYear ?? 0) >= 2024 && explorationIds.length < 8) {
             explorationIds.add(g.id);
           }
           continue;
@@ -201,10 +237,16 @@ class BuildOptimizer {
         }
         validGpus.add(g);
       }
+      if (missingGpus.isNotEmpty) {
+        missingGpus.sort((a, b) => _gpuHeuristic(b, req).compareTo(_gpuHeuristic(a, req)));
+        for (final g in missingGpus.take(4)) {
+          if (!explorationIds.contains(g.id)) explorationIds.add(g.id);
+        }
+      }
       gpus.addAll(_pickDiverseParts(
         validGpus,
         limit: config.gpuTopK,
-        prices: prices,
+        quoteOf: (p) => slotQuote('gpu', p),
         guideYuan: gpuGuide,
         perfOf: (p) => _gpuHeuristic(p, req),
         mustKeepIds: {
@@ -223,17 +265,19 @@ class BuildOptimizer {
     final motherboards = <IndexedPart>[];
     for (final sock in activeSockets) {
       final bySock = index.motherboards.where((m) {
-        if (!req.allowSalvage && m.isSalvage) return false;
+        if (!req.allowsSalvageForSlot('motherboard') && m.isSalvage) return false;
         if (m.socket != sock) return false;
         if (lockedPartIds['motherboard'] != null &&
             req.lock.contains('motherboard') &&
             m.id != lockedPartIds['motherboard']) {
           return false;
         }
-        final q = prices.quoteOf(m.id);
+        final q = slotQuote('motherboard', m);
         return q.isKnown || req.own.contains('motherboard');
       }).toList()
-        ..sort((a, b) => _mbScore(a, prices, req).compareTo(_mbScore(b, prices, req)));
+        ..sort((a, b) =>
+            _mbScore(a, (p) => slotQuote('motherboard', p), req)
+                .compareTo(_mbScore(b, (p) => slotQuote('motherboard', p), req)));
       motherboards.addAll(bySock.take(config.mbPerSocket));
     }
     _ensureIncluded(motherboards, index.byId[lockedPartIds['motherboard']]);
@@ -245,11 +289,12 @@ class BuildOptimizer {
             ? 16
             : req.minRamGb;
     final rams = <IndexedPart>[];
-    final ddrList =
-        req.allowSalvage ? const ['DDR5', 'DDR4', 'DDR3'] : const ['DDR5', 'DDR4'];
+    final ddrList = req.allowsSalvageForSlot('ram')
+        ? const ['DDR5', 'DDR4', 'DDR3']
+        : const ['DDR5', 'DDR4'];
     for (final ddr in ddrList) {
       final list = index.rams.where((r) {
-        if (!req.allowSalvage && r.isSalvage) return false;
+        if (!req.allowsSalvageForSlot('ram') && r.isSalvage) return false;
         if (r.ddr != ddr) return false;
         if (req.exactRamGb != null && r.ramGb != req.exactRamGb) return false;
         if (defaultMinRamGb != null && (r.ramGb ?? 0) < defaultMinRamGb) {
@@ -260,10 +305,11 @@ class BuildOptimizer {
             r.id != lockedPartIds['ram']) {
           return false;
         }
-        final q = prices.quoteOf(r.id);
+        final q = slotQuote('ram', r);
         return q.isKnown || req.own.contains('ram');
       }).toList()
-        ..sort((a, b) => prices.quoteOf(a.id).midFen.compareTo(prices.quoteOf(b.id).midFen));
+        ..sort((a, b) =>
+            slotQuote('ram', a).midFen.compareTo(slotQuote('ram', b).midFen));
       // 保留不同容量档与 ECC/普条分档（避免服务器 ECC 16G 挤掉普通 16G）
       final byCap = <String, IndexedPart>{};
       for (final r in list) {
@@ -281,9 +327,10 @@ class BuildOptimizer {
 
     // ---- 5) 硬盘候选 ----
     final allow128SalvageSsd =
-        req.allowSalvage && (req.isAggressive || req.isBootGoal || reqBudget <= 600);
+        req.allowsSalvageForSlot('storage') &&
+        (req.isAggressive || req.isBootGoal || reqBudget <= 600);
     final validSsds = index.storages.where((s) {
-      if (!req.allowSalvage && s.isSalvage) return false;
+      if (!req.allowsSalvageForSlot('storage') && s.isSalvage) return false;
       if (s.id == 'ssd_salvage_128gb' && !allow128SalvageSsd) return false;
       if (req.exactSsdGb != null && ((s.ssdGb ?? 0) - req.exactSsdGb!).abs() > 128) {
         return false;
@@ -296,10 +343,11 @@ class BuildOptimizer {
           s.id != lockedPartIds['storage']) {
         return false;
       }
-      final q = prices.quoteOf(s.id);
+      final q = slotQuote('storage', s);
       return q.isKnown || req.own.contains('storage');
     }).toList()
-      ..sort((a, b) => prices.quoteOf(a.id).midFen.compareTo(prices.quoteOf(b.id).midFen));
+      ..sort((a, b) =>
+          slotQuote('storage', a).midFen.compareTo(slotQuote('storage', b).midFen));
     final ssdByCap = <int, IndexedPart>{};
     for (final s in validSsds) {
       ssdByCap.putIfAbsent(s.ssdGb ?? 0, () => s);
@@ -314,16 +362,17 @@ class BuildOptimizer {
 
     // ---- 6) 电源候选（覆盖各功率档最划算款）----
     final validPsus = index.psus.where((p) {
-      if (!req.allowSalvage && p.isSalvage) return false;
+      if (!req.allowsSalvageForSlot('psu') && p.isSalvage) return false;
       if (lockedPartIds['psu'] != null &&
           req.lock.contains('psu') &&
           p.id != lockedPartIds['psu']) {
         return false;
       }
-      final q = prices.quoteOf(p.id);
+      final q = slotQuote('psu', p);
       return q.isKnown || req.own.contains('psu');
     }).toList()
-      ..sort((a, b) => prices.quoteOf(a.id).midFen.compareTo(prices.quoteOf(b.id).midFen));
+      ..sort((a, b) =>
+          slotQuote('psu', a).midFen.compareTo(slotQuote('psu', b).midFen));
     final psuByTier = <int, IndexedPart>{};
     for (final p in validPsus) {
       final w = p.psuWatts ?? 0;
@@ -340,19 +389,21 @@ class BuildOptimizer {
 
     // ---- 7) 机箱候选（同时保留 MATX 与 ATX 支持，兼顾白色/海景房偏好）----
     final allowOpenFrame =
-        req.allowSalvage && (req.isAggressive || req.isBootGoal || reqBudget <= 450);
+        req.allowsSalvageForSlot('case') &&
+        (req.isAggressive || req.isBootGoal || reqBudget <= 450);
     final validCases = index.cases.where((c) {
-      if (!req.allowSalvage && c.isSalvage) return false;
+      if (!req.allowsSalvageForSlot('case') && c.isSalvage) return false;
       if (c.id == 'case_salvage_openframe' && !allowOpenFrame) return false;
       if (lockedPartIds['case'] != null &&
           req.lock.contains('case') &&
           c.id != lockedPartIds['case']) {
         return false;
       }
-      final q = prices.quoteOf(c.id);
+      final q = slotQuote('case', c);
       return q.isKnown || req.own.contains('case');
     }).toList()
-      ..sort((a, b) => prices.quoteOf(a.id).midFen.compareTo(prices.quoteOf(b.id).midFen));
+      ..sort((a, b) =>
+          slotQuote('case', a).midFen.compareTo(slotQuote('case', b).midFen));
 
     final cases = <IndexedPart>[];
     // 至少覆盖 M-ATX 低价款、ATX 支持款、偏好款
@@ -423,9 +474,15 @@ class BuildOptimizer {
         (maxMidTotalYuan != null && maxMidTotalYuan > 0) ? maxMidTotalYuan * 100 : null;
 
     final salvageCooler = req.allowSalvage && (req.budget ?? 6000) <= 1800;
+    final trackTag = req.slotTracks.isEmpty && !req.ban.contains('used')
+        ? ''
+        : '|t:${req.slotTracks.entries.map((e) => '${e.key}=${e.value.map((t) => t.wire).join(",")}').join(";")}${req.ban.contains("used") ? "|nu" : ""}';
 
-    int quickPartFen(String slot, IndexedPart p) =>
-        req.own.contains(slot) ? 0 : prices.quoteOf(p.id).midFen;
+    int quickPartFen(String slot, IndexedPart p) => req.own.contains(slot)
+        ? 0
+        : prices
+            .quoteFor(p.id, allowedTracks: req.allowedTracksForSlot(slot))
+            .midFen;
 
     // 辅助函数：对完整候选调用冻结版 DIYAss-2.0 并按 PlanRanker 记分
     void evaluateComplete({
@@ -469,7 +526,7 @@ class BuildOptimizer {
       );
       if (!seenKeys.add(key)) return;
 
-      final cacheKey = '$key@${prices.version}';
+      final cacheKey = '$key@${prices.version}$trackTag';
       final plan = assembleBuildPlan(
         name: 'candidate',
         cpu: cpu,
@@ -482,20 +539,12 @@ class BuildOptimizer {
         cooler: cooler,
         priceEngine: prices,
         ownedSlots: req.own,
+        req: req,
       );
-      // 只传入当前 7 件配件规格给 DIYAss-2.0，结果与传全库完全一致但跳过 425 件全库扫描（约 70 倍提速）
-      final miniLib = <HardwareSpec>[
-        cpu.spec,
-        if (gpu != null) gpu.spec,
-        mb.spec,
-        ram.spec,
-        ssd.spec,
-        psu.spec,
-        pcCase.spec,
-      ];
+      // index.library 已绑定不可变 HardwareMatchIndex（精确型号 O(1) 哈希直中），省去每候选重建小列表与重复规范化
       final radar = radarCache.putIfAbsent(
         cacheKey,
-        () => computeRadarSummary(plan, miniLib),
+        () => computeRadarSummary(plan, index.library),
       );
       final ranked = PlanRanker.evaluateAndRank(
         cpu: cpu,
@@ -566,8 +615,11 @@ class BuildOptimizer {
     final maxBudgetFen = strictMidCapFen != null
         ? math.min(reqMaxBudgetFen, strictMidCapFen)
         : reqMaxBudgetFen;
-    int partFen(String slot, IndexedPart p) =>
-        req.own.contains(slot) ? 0 : prices.quoteOf(p.id).midFen;
+    int partFen(String slot, IndexedPart p) => req.own.contains(slot)
+        ? 0
+        : prices
+            .quoteFor(p.id, allowedTracks: req.allowedTracksForSlot(slot))
+            .midFen;
 
     final minSsdFen = pool.storages.map((s) => partFen('storage', s)).reduce(math.min);
     final minPsuFen = pool.psus.map((p) => partFen('psu', p)).reduce(math.min);
@@ -1150,6 +1202,7 @@ class BuildOptimizer {
               cooler: plan.cooler,
               priceEngine: prices,
               ownedSlots: req.own,
+              req: req,
             );
             final miniLib = <HardwareSpec>[
               plan.cpu.spec,
@@ -1161,7 +1214,7 @@ class BuildOptimizer {
               plan.pcCase.spec,
             ];
             final radar = radarCache.putIfAbsent(
-              '$key@${prices.version}',
+              '$key@${prices.version}$trackTag',
               () => computeRadarSummary(built, miniLib),
             );
             evaluated.add(PlanRanker.evaluateAndRank(
@@ -1349,7 +1402,7 @@ class BuildOptimizer {
   static List<IndexedPart> _pickDiverseParts(
     List<IndexedPart> source, {
     required int limit,
-    required PriceEngine prices,
+    required PriceQuote Function(IndexedPart) quoteOf,
     required double guideYuan,
     required double Function(IndexedPart) perfOf,
     required Set<String> mustKeepIds,
@@ -1364,8 +1417,8 @@ class BuildOptimizer {
     }
 
     // 优先给真实报价/基准锚点分配 85% 候选席位，防止低可信 kNN 估价型号挤出主流在售件
-    final nonEst = source.where((p) => !prices.quoteOf(p.id).estimated).toList();
-    final estOnly = source.where((p) => prices.quoteOf(p.id).estimated).toList();
+    final nonEst = source.where((p) => !quoteOf(p).estimated).toList();
+    final estOnly = source.where((p) => quoteOf(p).estimated).toList();
     final primaryCap = estOnly.isEmpty ? limit : math.max(1, (limit * 0.85).ceil());
 
     void fillFrom(List<IndexedPart> pool, int cap) {
@@ -1376,7 +1429,7 @@ class BuildOptimizer {
 
       // 拆分为预算下半段 [0.45x, 1.00x] 与上半段 (1.00x, 1.45x]，防止高价上沿挤掉中档甜点 CPU/GPU
       final lowerGuide = pool.where((p) {
-        final y = prices.quoteOf(p.id).midYuan;
+        final y = quoteOf(p).midYuan;
         return y >= guideYuan * 0.45 && y <= guideYuan;
       }).toList()
         ..sort((a, b) => perfOf(b).compareTo(perfOf(a)));
@@ -1386,7 +1439,7 @@ class BuildOptimizer {
       }
 
       final upperGuide = pool.where((p) {
-        final y = prices.quoteOf(p.id).midYuan;
+        final y = quoteOf(p).midYuan;
         return y > guideYuan && y <= guideYuan * 1.45;
       }).toList()
         ..sort((a, b) => perfOf(b).compareTo(perfOf(a)));
@@ -1397,8 +1450,8 @@ class BuildOptimizer {
 
       final byValue = List<IndexedPart>.of(pool)
         ..sort((a, b) {
-          final va = perfOf(a) / math.max(100, prices.quoteOf(a.id).midYuan);
-          final vb = perfOf(b) / math.max(100, prices.quoteOf(b.id).midYuan);
+          final va = perfOf(a) / math.max(100, quoteOf(a).midYuan);
+          final vb = perfOf(b) / math.max(100, quoteOf(b).midYuan);
           return vb.compareTo(va);
         });
       for (final p in byValue.take((cap * 0.25).ceil())) {
@@ -1408,7 +1461,7 @@ class BuildOptimizer {
 
       final specialists = pool.where((p) {
         if (!specialistFilter(p)) return false;
-        return prices.quoteOf(p.id).midYuan <= guideYuan * 1.65;
+        return quoteOf(p).midYuan <= guideYuan * 1.65;
       }).toList()
         ..sort((a, b) => perfOf(b).compareTo(perfOf(a)));
       for (final p in specialists.take(2)) {
@@ -1417,8 +1470,7 @@ class BuildOptimizer {
       }
 
       final byCheap = List<IndexedPart>.of(pool)
-        ..sort((a, b) =>
-            prices.quoteOf(a.id).midFen.compareTo(prices.quoteOf(b.id).midFen));
+        ..sort((a, b) => quoteOf(a).midFen.compareTo(quoteOf(b).midFen));
       for (final p in byCheap.take(2)) {
         if (chosen.length >= cap) break;
         addPart(p);
@@ -1438,8 +1490,12 @@ class BuildOptimizer {
     return chosen;
   }
 
-  static double _mbScore(IndexedPart mb, PriceEngine prices, AgentRequest req) {
-    final price = prices.quoteOf(mb.id).midYuan;
+  static double _mbScore(
+    IndexedPart mb,
+    PriceQuote Function(IndexedPart) quoteOf,
+    AgentRequest req,
+  ) {
+    final price = quoteOf(mb).midYuan;
     final whiteBonus = (req.pref.contains('white') && mb.isWhite) ? -120.0 : 0.0;
     return price + whiteBonus;
   }

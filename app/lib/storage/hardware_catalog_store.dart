@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../data/hardware_library.dart';
 import '../models/hardware_spec.dart';
 import '../utils/json_safe.dart';
 
@@ -20,5 +21,6 @@ class HardwareCatalogStore {
     final prefs = await SharedPreferences.getInstance();
     final raw = jsonEncode(specs.map((e) => e.toJson()).toList());
     await prefs.setString(_key, raw);
+    HardwareLibraryRepository.instance.invalidate();
   }
 }

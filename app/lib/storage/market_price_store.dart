@@ -34,13 +34,18 @@ class MarketPriceStore {
 
   bool _loaded = false;
   final Map<String, PriceQuote> _skuQuotes = {};
+  final Map<String, PriceQuote> _trackQuotes = {}; // key: '$partId|${track.wire}'
   final Map<String, RamMarketRate> _ramRates = {};
+  final Map<String, MarketIndexRate> _marketIndexes = {};
 
   /// 基于当前静态锚点计算 DDR4 / DDR5 的每 GB 基准中位价（分/GB）
   late final Map<String, int> _baselinePerGbFen = _computeBaselinePerGb();
 
   Map<String, PriceQuote> get skuQuotes => Map.unmodifiable(_skuQuotes);
+  List<PriceQuote> get trackQuotes => List.unmodifiable(_trackQuotes.values);
   Map<String, RamMarketRate> get ramRates => Map.unmodifiable(_ramRates);
+  Map<String, MarketIndexRate> get marketIndexes =>
+      Map.unmodifiable(_marketIndexes);
 
   /// 默认主流参考：DDR4 16GB / DDR5 32GB 基准元
   double get baselineDdr4_16gYuan =>
@@ -76,10 +81,23 @@ class MarketPriceStore {
     return DateTime.now().difference(t).inHours >= _kRamAutoStaleHours;
   }
 
-  Future<void> init({bool forceReload = false}) async {
-    if (_loaded && !forceReload) return;
-    _skuQuotes.clear();
-    _ramRates.clear();
+  Future<void>? _initInFlight;
+
+  Future<void> init({bool forceReload = false}) {
+    if (_loaded && !forceReload) return Future.value();
+    if (!forceReload && _initInFlight != null) return _initInFlight!;
+    final task = _doInit();
+    _initInFlight = task;
+    return task.whenComplete(() {
+      if (identical(_initInFlight, task)) _initInFlight = null;
+    });
+  }
+
+  Future<void> _doInit() async {
+    final nextSkus = <String, PriceQuote>{};
+    final nextTracks = <String, PriceQuote>{};
+    final nextRam = <String, RamMarketRate>{};
+    final nextIndexes = <String, MarketIndexRate>{};
     try {
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString(_kStorageKey);
@@ -93,9 +111,28 @@ class MarketPriceStore {
               if (e.value is! Map) continue;
               final m = Map<String, dynamic>.from(e.value as Map);
               final q = _quoteFromJson(e.key.toString(), m);
-              if (q != null &&
-                  now.difference(q.updatedAt).inDays <= _kSkuMaxAgeDays) {
-                _skuQuotes[q.partId] = q;
+              if (q != null && _withinTrackMaxAge(q, now)) {
+                nextSkus[q.partId] = q;
+                nextTracks['${q.partId}|${q.track.wire}'] = q;
+              }
+            }
+          }
+          final rawV2 = decoded['skusV2'];
+          if (rawV2 is Map) {
+            for (final e in rawV2.entries) {
+              if (e.value is! Map) continue;
+              final m = Map<String, dynamic>.from(e.value as Map);
+              final partId = (m['partId'] ?? e.key.toString().split('|').first).toString();
+              final q = _quoteFromJson(partId, m);
+              if (q != null && _withinTrackMaxAge(q, now)) {
+                nextTracks['${q.partId}|${q.track.wire}'] = q;
+                final curPrimary = nextSkus[q.partId];
+                if (q.source == PriceKind.verified ||
+                    curPrimary == null ||
+                    (curPrimary.source != PriceKind.verified &&
+                        q.track == PriceTrack.newRetail)) {
+                  nextSkus[q.partId] = q;
+                }
               }
             }
           }
@@ -111,21 +148,57 @@ class MarketPriceStore {
                 // 非手动云端缓存保留最多 7 天
                 if (rate.source == PriceKind.verified ||
                     now.difference(rate.updatedAt).inDays <= _kSkuMaxAgeDays) {
-                  _ramRates[rate.ddr] = rate;
+                  nextRam[rate.ddr] = rate;
                 }
+              }
+            }
+          }
+          final rawIdx = decoded['marketIndexes'];
+          if (rawIdx is Map) {
+            for (final e in rawIdx.entries) {
+              if (e.value is! Map) continue;
+              final idx = MarketIndexRate.fromJson(
+                e.key.toString(),
+                Map<String, dynamic>.from(e.value as Map),
+              );
+              if (idx != null && idx.isValid) {
+                nextIndexes[idx.group] = idx;
               }
             }
           }
         }
       }
     } catch (_) {}
+    _skuQuotes
+      ..clear()
+      ..addAll(nextSkus);
+    _trackQuotes
+      ..clear()
+      ..addAll(nextTracks);
+    _ramRates
+      ..clear()
+      ..addAll(nextRam);
+    _marketIndexes
+      ..clear()
+      ..addAll(nextIndexes);
     _loaded = true;
   }
 
-  /// 持久化云端返回的实时单品报价与 DDR4/DDR5 代际行情指数
+  static bool _withinTrackMaxAge(PriceQuote q, DateTime now) {
+    if (q.source == PriceKind.verified) return true;
+    final maxDays = switch (q.track) {
+      PriceTrack.newRetail || PriceTrack.tray => _kSkuMaxAgeDays,
+      PriceTrack.used => 14,
+      PriceTrack.salvage => 30,
+    };
+    return now.difference(q.effectiveAsOf).inDays <= maxDays;
+  }
+
+  /// 持久化云端返回的实时多轨报价、内存代际指数与全品类分组行情指数
   Future<void> saveCloudUpdate({
     Iterable<PriceQuote> quotes = const [],
     Map<String, RamMarketRate> ramRates = const {},
+    Map<String, MarketIndexRate> marketIndexes = const {},
   }) async {
     var dirty = false;
     for (final q in quotes) {
@@ -133,7 +206,23 @@ class MarketPriceStore {
       if (q.source == PriceKind.web ||
           q.source == PriceKind.community ||
           q.source == PriceKind.verified) {
-        _skuQuotes[q.partId] = q;
+        final key = '${q.partId}|${q.track.wire}';
+        final prev = _trackQuotes[key];
+        // 用户手动锁价永不被云端普通行情覆盖
+        if (prev != null &&
+            prev.source == PriceKind.verified &&
+            q.source != PriceKind.verified) {
+          continue;
+        }
+        _trackQuotes[key] = q;
+        final prevPrimary = _skuQuotes[q.partId];
+        if (prevPrimary == null ||
+            q.source == PriceKind.verified ||
+            (prevPrimary.source != PriceKind.verified &&
+                (prevPrimary.track == q.track ||
+                    q.track == PriceTrack.newRetail))) {
+          _skuQuotes[q.partId] = q;
+        }
         dirty = true;
       }
     }
@@ -149,7 +238,39 @@ class MarketPriceStore {
       _ramRates[rate.ddr] = rate;
       dirty = true;
     }
+    for (final e in marketIndexes.entries) {
+      if (!e.value.isValid) continue;
+      _marketIndexes[e.key] = e.value;
+      dirty = true;
+    }
     if (dirty) await _persist();
+  }
+
+  /// 用户手动校准单件硬件实付/所见现价（本机立刻生效并持久锁定）
+  Future<PriceQuote> setUserPriceOverride({
+    required String partId,
+    required PriceTrack track,
+    required double priceYuan,
+  }) async {
+    final now = DateTime.now();
+    final q = PriceQuote.fromYuan(
+      partId: partId,
+      midYuan: priceYuan,
+      lowYuan: priceYuan * 0.99,
+      highYuan: priceYuan * 1.01,
+      confidence: 0.96,
+      sampleCount: 1,
+      source: PriceKind.verified,
+      updatedAt: now,
+      asOf: now,
+      estimated: false,
+      track: track,
+      kind: QuoteKind.paidClaim,
+    );
+    _trackQuotes['$partId|${track.wire}'] = q;
+    _skuQuotes[partId] = q;
+    await _persist();
+    return q;
   }
 
   /// 用户自定义当前主流内存行情（输入 DDR4 16GB 与/或 DDR5 32GB 市场价，自动按比例联动全库内存）
@@ -193,22 +314,25 @@ class MarketPriceStore {
     await _persist();
   }
 
-  /// 供硬件详情页与配件选择器使用的统一参考价解析（优先实时行情 / 内存行情联动，兜底静态锚点）
+  /// 供硬件详情页与配件选择器使用的统一参考价解析（优先实时多轨行情 / 内存与分组大盘指数联动，兜底静态锚点）
   EffectivePriceInfo? effectivePriceFor(HardwareSpec spec) {
     final direct = _skuQuotes[spec.id];
     if (direct != null &&
         direct.isKnown &&
         !direct.estimated &&
         (spec.category != '内存' || !hasManualRamRate)) {
-      final label = switch (direct.source) {
-        PriceKind.verified => '实价记录',
+      final trackPrefix = direct.track == PriceTrack.newRetail
+          ? ''
+          : '${direct.track.label}  ';
+      final baseLabel = switch (direct.source) {
+        PriceKind.verified => '实价锁定',
         PriceKind.community => '社区行情',
-        PriceKind.web => '实时行情',
+        PriceKind.web => direct.freshnessLabel,
         _ => '参考价（$kRefPriceDate）',
       };
       return EffectivePriceInfo(
         price: direct.midYuan.roundToDouble(),
-        sourceLabel: label,
+        sourceLabel: '$trackPrefix$baseLabel',
         isLive: true,
       );
     }
@@ -234,11 +358,40 @@ class MarketPriceStore {
     }
 
     if (baseRef != null && baseRef > 0) {
+      final idxGroup = _indexGroupFor(spec);
+      final idx = idxGroup == null ? null : _marketIndexes[idxGroup];
+      if (idx != null && idx.isValid) {
+        final ratio = math.pow(idx.level / 100.0, 0.85).toDouble().clamp(0.45, 2.5);
+        if ((ratio - 1.0).abs() >= 0.03) {
+          return EffectivePriceInfo(
+            price: (baseRef * ratio).roundToDouble(),
+            sourceLabel: '行情指数联动',
+            isLive: true,
+          );
+        }
+      }
       return EffectivePriceInfo(
         price: baseRef,
         sourceLabel: '参考价（$kRefPriceDate）',
         isLive: false,
       );
+    }
+    return null;
+  }
+
+  static String? _indexGroupFor(HardwareSpec spec) {
+    final baseTrack = PriceEngine.defaultTrackForSpec(spec);
+    if (spec.category == '显卡') {
+      if (baseTrack == PriceTrack.salvage) return 'gpu_salvage';
+      if (baseTrack == PriceTrack.used) return 'gpu_used_main';
+      return 'gpu_new_main';
+    }
+    if (spec.category == 'CPU') {
+      if (baseTrack == PriceTrack.salvage) return 'cpu_salvage';
+      return 'cpu_tray_main';
+    }
+    if (spec.category == '硬盘' && baseTrack == PriceTrack.newRetail) {
+      return 'ssd_pcie4';
     }
     return null;
   }
@@ -250,8 +403,14 @@ class MarketPriceStore {
         'skus': {
           for (final e in _skuQuotes.entries) e.key: _quoteToJson(e.value),
         },
+        'skusV2': {
+          for (final e in _trackQuotes.entries) e.key: _quoteToJson(e.value),
+        },
         'ramIndex': {
           for (final e in _ramRates.entries) e.key: e.value.toJson(),
+        },
+        'marketIndexes': {
+          for (final e in _marketIndexes.entries) e.key: e.value.toJson(),
         },
       };
       await prefs.setString(_kStorageKey, jsonEncode(payload));
@@ -308,13 +467,18 @@ class MarketPriceStore {
   }
 
   static Map<String, dynamic> _quoteToJson(PriceQuote q) => {
+        'partId': q.partId,
         'lowFen': q.lowFen,
         'midFen': q.midFen,
         'highFen': q.highFen,
         'confidence': q.confidence,
         'sampleCount': q.sampleCount,
         'source': q.source.name,
+        'track': q.track.wire,
+        'kind': q.kind.wire,
+        'asOf': q.effectiveAsOf.millisecondsSinceEpoch,
         'updatedAt': q.updatedAt.millisecondsSinceEpoch,
+        if (q.flags.isNotEmpty) 'flags': q.flags,
       };
 
   static PriceQuote? _quoteFromJson(String id, Map<String, dynamic> m) {
@@ -326,7 +490,7 @@ class MarketPriceStore {
     final samples = (m['sampleCount'] is num) ? (m['sampleCount'] as num).toInt() : 1;
     final srcStr = (m['source'] ?? 'web').toString().toLowerCase();
     final source = switch (srcStr) {
-      'verified' => PriceKind.verified,
+      'verified' || 'api' => PriceKind.verified,
       'community' => PriceKind.community,
       'web' => PriceKind.web,
       _ => PriceKind.baseline,
@@ -334,6 +498,12 @@ class MarketPriceStore {
     final ts = (m['updatedAt'] is num)
         ? (m['updatedAt'] as num).toInt()
         : DateTime.now().millisecondsSinceEpoch;
+    final asOfMs = (m['asOf'] is num) ? (m['asOf'] as num).toInt() : ts;
+    final track = parsePriceTrack('${m['track'] ?? ''}') ?? PriceTrack.newRetail;
+    final kind = parseQuoteKind('${m['kind'] ?? ''}');
+    final flags = m['flags'] is List
+        ? [for (final f in m['flags'] as List) '$f'.trim()]
+        : const <String>[];
     return PriceQuote(
       partId: id,
       lowFen: math.min(low, mid),
@@ -343,7 +513,11 @@ class MarketPriceStore {
       sampleCount: samples,
       source: source,
       updatedAt: DateTime.fromMillisecondsSinceEpoch(ts),
+      asOf: DateTime.fromMillisecondsSinceEpoch(asOfMs),
       estimated: false,
+      track: track,
+      kind: kind,
+      flags: flags,
     );
   }
 }

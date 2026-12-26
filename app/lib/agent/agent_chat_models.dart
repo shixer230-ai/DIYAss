@@ -2,6 +2,9 @@ import '../models/build_plan.dart';
 import '../utils/json_safe.dart';
 import 'agent_models.dart';
 import 'plan_ranker.dart';
+import 'price_engine.dart';
+
+export 'price_engine.dart' show AgentPartPriceMeta, PriceTrack, PriceTrackX, parsePriceTrack;
 
 /// 单条 AI 回复里保存的推荐方案快照（六维雷达图在展示时按本地硬件库实时重算，保持同步载荷轻巧）
 class AgentPlanSnapshot {
@@ -13,6 +16,7 @@ class AgentPlanSnapshot {
     required this.grade,
     required this.focusHeadline,
     this.warnings = const [],
+    this.partMeta = const {},
   });
 
   final String label;
@@ -22,6 +26,25 @@ class AgentPlanSnapshot {
   final FeasibilityGrade grade;
   final String focusHeadline;
   final List<String> warnings;
+  /// 按槽位键（cpu/gpu/motherboard/ram/storage/psu/case）索引的成色与行情元数据
+  final Map<String, AgentPartPriceMeta> partMeta;
+
+  AgentPlanSnapshot copyWith({
+    BuildPlan? plan,
+    int? midTotalYuan,
+    int? highTotalYuan,
+    Map<String, AgentPartPriceMeta>? partMeta,
+  }) =>
+      AgentPlanSnapshot(
+        label: label,
+        plan: plan ?? this.plan,
+        midTotalYuan: midTotalYuan ?? this.midTotalYuan,
+        highTotalYuan: highTotalYuan ?? this.highTotalYuan,
+        grade: grade,
+        focusHeadline: focusHeadline,
+        warnings: warnings,
+        partMeta: partMeta ?? this.partMeta,
+      );
 
   factory AgentPlanSnapshot.fromRanked(RankedPlan ranked) => AgentPlanSnapshot(
         label: ranked.label,
@@ -37,6 +60,7 @@ class AgentPlanSnapshot {
         grade: ranked.grade,
         focusHeadline: ranked.focus.headline,
         warnings: List<String>.from(ranked.warnings),
+        partMeta: Map<String, AgentPartPriceMeta>.from(ranked.partMeta),
       );
 
   Map<String, dynamic> toJson() => {
@@ -47,6 +71,10 @@ class AgentPlanSnapshot {
         'grade': grade.name,
         'focusHeadline': focusHeadline,
         if (warnings.isNotEmpty) 'warnings': warnings,
+        if (partMeta.isNotEmpty)
+          'partMeta': {
+            for (final e in partMeta.entries) e.key: e.value.toJson(),
+          },
       };
 
   factory AgentPlanSnapshot.fromJson(Map<String, dynamic> json) {
@@ -58,6 +86,14 @@ class AgentPlanSnapshot {
       (g) => g.name == gradeName,
       orElse: () => FeasibilityGrade.b,
     );
+    final rawMeta = asStringMap(json['partMeta']);
+    final meta = <String, AgentPartPriceMeta>{};
+    for (final e in rawMeta.entries) {
+      if (e.value is Map) {
+        meta[e.key] =
+            AgentPartPriceMeta.fromJson(Map<String, dynamic>.from(e.value as Map));
+      }
+    }
     return AgentPlanSnapshot(
       label: asString(json['label'], '综合推荐'),
       plan: plan,
@@ -69,6 +105,7 @@ class AgentPlanSnapshot {
           .map((e) => '$e'.trim())
           .where((e) => e.isNotEmpty)
           .toList(),
+      partMeta: meta,
     );
   }
 }
@@ -104,13 +141,14 @@ class AgentChatMessage {
 
   AgentChatMessage copyWith({
     int? selectedPlanIdx,
+    List<AgentPlanSnapshot>? plans,
   }) =>
       AgentChatMessage(
         id: id,
         role: role,
         text: text,
         tradeNote: tradeNote,
-        plans: plans,
+        plans: plans ?? this.plans,
         selectedPlanIdx: selectedPlanIdx ?? this.selectedPlanIdx,
         steps: steps,
         createdAt: createdAt,

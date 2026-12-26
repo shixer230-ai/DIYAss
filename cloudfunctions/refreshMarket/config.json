@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "openapi": []
+  },
+  "triggers": [
+    {
+      "name": "refreshMarketTimer",
+      "type": "timer",
+      "config": "0 17 8,14,21 * * * *"
+    }
+  ]
+}

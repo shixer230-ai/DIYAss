@@ -102,28 +102,84 @@ vec2 sceneGrad(vec2 p) {
 // BackdropFilter blur produces inside a ClipRRect (ghost reflection below the
 // bar, edge falloff, and the horizontal seam across it).
 //
-// Samples are placed on a golden-angle (Vogel) spiral with a Gaussian weight:
-// the spiral fills the disc evenly (no concentric rings → no visible banding /
-// "stepping") and `r = sqrt(t)` gives uniform area density. 24 taps reads as a
-// smooth frost.
+// Samples are placed on a golden-angle (Vogel) spiral with a Gaussian weight,
+// precomputed offline into normalized constants (zero per-pixel sqrt/exp/sin/cos).
 vec3 frostedSample(vec2 uv, vec2 pxToUv, float radiusPx) {
   if (radiusPx <= 0.5) {
     return texture(uBackdrop, uv).rgb;
   }
-  const int kTaps = 24;
-  const float kGolden = 2.399963229728653; // golden angle, radians
+  vec2 scale = radiusPx * pxToUv;
   vec3 sum = vec3(0.0);
-  float wsum = 0.0;
-  for (int i = 0; i < kTaps; i++) {
-    float t = (float(i) + 0.5) / float(kTaps);
-    float rad = sqrt(t) * radiusPx;       // uniform disc coverage
-    float a = float(i) * kGolden;
-    float w = exp(-2.0 * t);              // Gaussian falloff (t == (r/R)^2)
-    vec2 off = vec2(cos(a), sin(a)) * rad * pxToUv;
-    sum += texture(uBackdrop, uv + off).rgb * w;
-    wsum += w;
+  sum += texture(uBackdrop, uv + vec2(+0.1443376, +0.0000000) * scale).rgb * 0.0924700;
+  sum += texture(uBackdrop, uv + vec2(-0.1843422, +0.1688726) * scale).rgb * 0.0850765;
+  sum += texture(uBackdrop, uv + vec2(+0.0282165, -0.3215128) * scale).rgb * 0.0782742;
+  sum += texture(uBackdrop, uv + vec2(+0.2323514, +0.3030613) * scale).rgb * 0.0720157;
+  sum += texture(uBackdrop, uv + vec2(-0.4263934, -0.0754230) * scale).rgb * 0.0662577;
+  sum += texture(uBackdrop, uv + vec2(+0.4039171, -0.2569390) * scale).rgb * 0.0609600;
+  sum += texture(uBackdrop, uv + vec2(-0.1351024, +0.5025741) * scale).rgb * 0.0560859;
+  sum += texture(uBackdrop, uv + vec2(-0.2576549, -0.4960988) * scale).rgb * 0.0516015;
+  sum += texture(uBackdrop, uv + vec2(+0.5590080, +0.2041488) * scale).rgb * 0.0474757;
+  sum += texture(uBackdrop, uv + vec2(-0.5815547, +0.2400573) * scale).rgb * 0.0436798;
+  sum += texture(uBackdrop, uv + vec2(+0.2803478, -0.5990869) * scale).rgb * 0.0401873;
+  sum += texture(uBackdrop, uv + vec2(+0.2071699, +0.6604902) * scale).rgb * 0.0369741;
+  sum += texture(uBackdrop, uv + vec2(-0.6244124, -0.3618598) * scale).rgb * 0.0340178;
+  sum += texture(uBackdrop, uv + vec2(+0.7325068, -0.1610396) * scale).rgb * 0.0312979;
+  sum += texture(uBackdrop, uv + vec2(-0.4470375, +0.6358649) * scale).rgb * 0.0287955;
+  sum += texture(uBackdrop, uv + vec2(-0.1032760, -0.7969739) * scale).rgb * 0.0264931;
+  sum += texture(uBackdrop, uv + vec2(+0.6340135, +0.5343472) * scale).rgb * 0.0243748;
+  sum += texture(uBackdrop, uv + vec2(-0.8531834, +0.0352818) * scale).rgb * 0.0224259;
+  sum += texture(uBackdrop, uv + vec2(+0.6223318, -0.6193032) * scale).rgb * 0.0206329;
+  sum += texture(uBackdrop, uv + vec2(-0.0416364, +0.9004257) * scale).rgb * 0.0189831;
+  sum += texture(uBackdrop, uv + vec2(-0.5921507, -0.7095944) * scale).rgb * 0.0174653;
+  sum += texture(uBackdrop, uv + vec2(+0.9380321, +0.1262109) * scale).rgb * 0.0160689;
+  sum += texture(uBackdrop, uv + vec2(-0.7947927, +0.5529960) * scale).rgb * 0.0147841;
+  sum += texture(uBackdrop, uv + vec2(+0.2171831, -0.9654005) * scale).rgb * 0.0136020;
+  return sum;
+}
+
+vec3 frostedTapRgb(vec2 uvR, vec2 uvG, vec2 uvB, vec2 off) {
+  return vec3(
+    texture(uBackdrop, uvR + off).r,
+    texture(uBackdrop, uvG + off).g,
+    texture(uBackdrop, uvB + off).b
+  );
+}
+
+vec3 frostedSampleChromatic(vec2 uvR, vec2 uvG, vec2 uvB, vec2 pxToUv, float radiusPx) {
+  if (radiusPx <= 0.5) {
+    return vec3(
+      texture(uBackdrop, uvR).r,
+      texture(uBackdrop, uvG).g,
+      texture(uBackdrop, uvB).b
+    );
   }
-  return sum / wsum;
+  vec2 scale = radiusPx * pxToUv;
+  vec3 sum = vec3(0.0);
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.1443376, +0.0000000) * scale) * 0.0924700;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.1843422, +0.1688726) * scale) * 0.0850765;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.0282165, -0.3215128) * scale) * 0.0782742;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.2323514, +0.3030613) * scale) * 0.0720157;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.4263934, -0.0754230) * scale) * 0.0662577;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.4039171, -0.2569390) * scale) * 0.0609600;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.1351024, +0.5025741) * scale) * 0.0560859;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.2576549, -0.4960988) * scale) * 0.0516015;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.5590080, +0.2041488) * scale) * 0.0474757;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.5815547, +0.2400573) * scale) * 0.0436798;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.2803478, -0.5990869) * scale) * 0.0401873;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.2071699, +0.6604902) * scale) * 0.0369741;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.6244124, -0.3618598) * scale) * 0.0340178;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.7325068, -0.1610396) * scale) * 0.0312979;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.4470375, +0.6358649) * scale) * 0.0287955;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.1032760, -0.7969739) * scale) * 0.0264931;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.6340135, +0.5343472) * scale) * 0.0243748;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.8531834, +0.0352818) * scale) * 0.0224259;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.6223318, -0.6193032) * scale) * 0.0206329;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.0416364, +0.9004257) * scale) * 0.0189831;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.5921507, -0.7095944) * scale) * 0.0174653;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.9380321, +0.1262109) * scale) * 0.0160689;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(-0.7947927, +0.5529960) * scale) * 0.0147841;
+  sum += frostedTapRgb(uvR, uvG, uvB, vec2(+0.2171831, -0.9654005) * scale) * 0.0136020;
+  return sum;
 }
 
 void main() {
@@ -179,11 +235,14 @@ void main() {
   float blurPx = uBlur * uSize.x; // fraction → pixels
   vec3 col;
   if (uChromatic > 0.0) {
-    // Chromatic dispersion: channels gather from slightly different distances.
-    col = vec3(
-      frostedSample(uv + gather * (1.0 + uChromatic), pxToUv, blurPx).r,
-      frostedSample(uv + gather, pxToUv, blurPx).g,
-      frostedSample(uv + gather * (1.0 - uChromatic), pxToUv, blurPx).b
+    // Chromatic dispersion: channels gather from slightly different distances
+    // while sharing the precomputed kernel offsets.
+    col = frostedSampleChromatic(
+      uv + gather * (1.0 + uChromatic),
+      uv + gather,
+      uv + gather * (1.0 - uChromatic),
+      pxToUv,
+      blurPx
     );
   } else {
     col = frostedSample(uv + gather, pxToUv, blurPx);

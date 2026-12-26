@@ -43,6 +43,25 @@ class _AnalysisPageState extends State<AnalysisPage>
   Set<String> _pendingDeletes = {}; // 待补删云端的自定义项目 id
   Set<String> _planPendingDeletes = {}; // 待补删云端的方案 id（与整机方案页共用墓碑）
 
+  // 缓存当前内置项目的排行结果，避免 Dropdown 展开/主题切换/常规重建时在 build 内重复算全库匹配
+  List<BuildPlan>? _rankedPlansRef;
+  ValueItem? _rankedItemRef;
+  List<HardwareSpec>? _rankedLibRef;
+  List<PlanValue> _rankedCache = const [];
+
+  List<PlanValue> _getRankedResults() {
+    if (identical(_rankedPlansRef, _plans) &&
+        identical(_rankedItemRef, _builtin) &&
+        identical(_rankedLibRef, _library)) {
+      return _rankedCache;
+    }
+    _rankedPlansRef = _plans;
+    _rankedItemRef = _builtin;
+    _rankedLibRef = _library;
+    _rankedCache = rankPlans(_plans, _builtin, _library);
+    return _rankedCache;
+  }
+
   @override
   bool get wantKeepAlive => true;
 
@@ -589,7 +608,7 @@ class _AnalysisPageState extends State<AnalysisPage>
   Widget _body(ThemeData theme, double topClearance) {
     if (_isCustom) return _customBody(theme, topClearance);
 
-    final results = rankPlans(_plans, _builtin, _library);
+    final results = _getRankedResults();
     final skipped = _plans.length - results.length;
     final topIndex = results.isEmpty ? 0.0 : results.first.index;
     final topPrice = results.isEmpty ? 0.0 : results.first.price;

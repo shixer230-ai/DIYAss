@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../data/hardware_library.dart';
 import '../models/hardware_spec.dart';
 import '../utils/json_safe.dart';
 
@@ -22,6 +23,7 @@ class UserSpecStore {
       _key,
       jsonEncode(specs.map((e) => e.toJson()).toList()),
     );
+    HardwareLibraryRepository.instance.invalidate();
   }
 
   Future<void> add(HardwareSpec spec) async {

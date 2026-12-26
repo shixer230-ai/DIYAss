@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import '../models/build_plan.dart';
 import '../utils/json_safe.dart';
+import 'price_engine.dart';
 
 /// 固定用途枚举：3A / 电竞 / 视频 / 综合 / AI / 核显办公
 const Set<String> kUseCaseKeys = {'aaa', 'es', 'vid', 'gen', 'ai', 'off'};
@@ -266,6 +267,7 @@ class AgentRequest {
     this.lock = const {},
     this.own = const {},
     this.sw = const {},
+    this.slotTracks = const {},
     this.scope = 'tower',
     this.question,
   });
@@ -291,6 +293,8 @@ class AgentRequest {
   final Set<String> lock;
   final Set<String> own;
   final Set<String> sw;
+  /// 按槽位指定的成色/渠道允许轨道（如 gpu: {newRetail, used}、cpu: {tray}）
+  final Map<String, Set<PriceTrack>> slotTracks;
   final String scope;
   final String? question;
 
@@ -327,7 +331,49 @@ class AgentRequest {
       !ban.contains('used') &&
       (pref.contains('salvage') ||
           must.contains('salvage') ||
+          slotTracks.values.any((s) => s.contains(PriceTrack.salvage)) ||
           (budget != null && budget! <= 1800));
+
+  /// 返回指定槽位在当前需求下允许的交易成色轨；返回 null 表示沿用型号默认生命周期
+  Set<PriceTrack>? allowedTracksForSlot(String slot) {
+    final explicit = slotTracks[slot];
+    if (explicit != null && explicit.isNotEmpty) {
+      if (ban.contains('used')) {
+        final cleaned = explicit
+            .where((t) => t != PriceTrack.used && t != PriceTrack.salvage)
+            .toSet();
+        return cleaned.isEmpty ? const {PriceTrack.newRetail} : cleaned;
+      }
+      return explicit;
+    }
+    if (ban.contains('used')) {
+      return const {PriceTrack.newRetail};
+    }
+    if (allowSalvage) {
+      return slot == 'cpu'
+          ? const {
+              PriceTrack.newRetail,
+              PriceTrack.tray,
+              PriceTrack.used,
+              PriceTrack.salvage,
+            }
+          : const {
+              PriceTrack.newRetail,
+              PriceTrack.used,
+              PriceTrack.salvage,
+            };
+    }
+    return null;
+  }
+
+  bool allowsSalvageForSlot(String slot) {
+    final allowed = allowedTracksForSlot(slot);
+    if (allowed != null) {
+      return allowed.contains(PriceTrack.used) ||
+          allowed.contains(PriceTrack.salvage);
+    }
+    return allowSalvage;
+  }
 
   /// 返回移除预算上限但完整保留所有其他硬约束的副本，供 FeasibilityEngine 测算最低可行门槛
   AgentRequest withoutBudgetLimit() => copyWith(
@@ -391,6 +437,7 @@ class AgentRequest {
     Set<String>? lock,
     Set<String>? own,
     Set<String>? sw,
+    Map<String, Set<PriceTrack>>? slotTracks,
     String? scope,
     String? question,
     bool clearQuestion = false,
@@ -417,6 +464,7 @@ class AgentRequest {
       lock: lock ?? this.lock,
       own: own ?? this.own,
       sw: sw ?? this.sw,
+      slotTracks: slotTracks ?? this.slotTracks,
       scope: scope ?? this.scope,
       question: clearQuestion ? null : (question ?? this.question),
     );
@@ -471,6 +519,11 @@ class AgentRequest {
         if (lock.isNotEmpty) 'lock': lock.toList(),
         if (own.isNotEmpty) 'own': own.toList(),
         if (sw.isNotEmpty) 'sw': sw.toList(),
+        if (slotTracks.isNotEmpty)
+          'slotTracks': {
+            for (final e in slotTracks.entries)
+              e.key: [for (final t in e.value) t.wire],
+          },
         'scope': scope,
       };
 
@@ -489,6 +542,16 @@ class AgentRequest {
     String? optStr(String key) {
       final s = asString(json[key]).trim();
       return s.isEmpty ? null : s;
+    }
+    final rawTracks = asStringMap(json['slotTracks']);
+    final slotTracks = <String, Set<PriceTrack>>{};
+    for (final e in rawTracks.entries) {
+      final set = <PriceTrack>{};
+      for (final item in asList(e.value)) {
+        final t = parsePriceTrack('$item');
+        if (t != null) set.add(t);
+      }
+      if (set.isNotEmpty) slotTracks[e.key] = set;
     }
 
     return AgentRequest(
@@ -513,6 +576,7 @@ class AgentRequest {
       lock: strSet('lock'),
       own: strSet('own'),
       sw: strSet('sw'),
+      slotTracks: slotTracks,
       scope: optStr('scope') ?? 'tower',
     );
   }
@@ -530,6 +594,7 @@ class AgentPatch {
     this.addSets = const {},
     this.delSets = const {},
     this.clearFields = const {},
+    this.trackOverrides = const {},
     this.question,
     this.reply,
     this.metaPrefix,
@@ -545,6 +610,7 @@ class AgentPatch {
   final Map<String, List<String>> addSets;
   final Map<String, List<String>> delSets;
   final Set<String> clearFields;
+  final Map<String, List<String>> trackOverrides;
   final String? question;
   final String? reply;
   final MetaKind? metaPrefix; // 复合意图如「怎么这么贵，给我降 500」
@@ -560,6 +626,7 @@ class AgentPatch {
       addSets.isNotEmpty ||
       delSets.isNotEmpty ||
       clearFields.isNotEmpty ||
+      trackOverrides.isNotEmpty ||
       revertPrevious;
 
   bool get isEmpty =>
@@ -863,6 +930,27 @@ class AgentPatch {
       }
     }
 
+    final trackOverrides = <String, List<String>>{};
+    final rawTrackMap = payload['tracks'] ?? raw['tracks'];
+    if (rawTrackMap is Map) {
+      for (final e in rawTrackMap.entries) {
+        final slot = _normTrackSlot('${e.key}');
+        if (slot == null) continue;
+        final rawList = e.value is List ? (e.value as List) : [e.value];
+        final parsed = <String>[];
+        for (final item in rawList) {
+          final t = parsePriceTrack('$item');
+          if (t != null && (t != PriceTrack.tray || slot == 'cpu')) {
+            if (!parsed.contains(t.wire)) parsed.add(t.wire);
+          }
+        }
+        if (parsed.isNotEmpty) {
+          trackOverrides[slot] = parsed;
+          accepted.add('tracks.$slot');
+        }
+      }
+    }
+
     final q = normalizeQuestion(raw['q'] ?? payload['q']);
     final rRaw = raw['r'] ??
         raw['reply'] ??
@@ -881,6 +969,7 @@ class AgentPatch {
       addSets: addSets,
       delSets: delSets,
       clearFields: clearFields,
+      trackOverrides: trackOverrides,
       question: q,
       reply: r,
       metaPrefix: metaKind,
@@ -955,6 +1044,10 @@ AgentRequest mergeAndValidatePatch(AgentRequest prev, AgentPatch patch) {
   final lock = Set<String>.from(prev.lock);
   final own = Set<String>.from(prev.own);
   final sw = Set<String>.from(prev.sw);
+  final slotTracks = <String, Set<PriceTrack>>{
+    for (final e in prev.slotTracks.entries)
+      e.key: Set<PriceTrack>.from(e.value),
+  };
 
   void applyBag(
     Map<String, List<String>> bag, {
@@ -1080,6 +1173,31 @@ AgentRequest mergeAndValidatePatch(AgentRequest prev, AgentPatch patch) {
     }
   }
 
+  // 合并按槽位指定的成色轨道覆盖（显式开启二手时自动解除全局 ban.used 冲突）
+  if (patch.trackOverrides.isNotEmpty) {
+    for (final e in patch.trackOverrides.entries) {
+      final parsed = <PriceTrack>{
+        for (final w in e.value)
+          if (parsePriceTrack(w) != null) parsePriceTrack(w)!,
+      };
+      if (parsed.isEmpty) continue;
+      slotTracks[e.key] = parsed;
+      if (parsed.contains(PriceTrack.used) || parsed.contains(PriceTrack.salvage)) {
+        ban.remove('used');
+      }
+    }
+  }
+  if ((patch.addSets['ban'] ?? const <String>[]).contains('used')) {
+    slotTracks.removeWhere((_, v) =>
+        v.every((t) => t == PriceTrack.used || t == PriceTrack.salvage));
+    for (final k in slotTracks.keys.toList()) {
+      slotTracks[k] = slotTracks[k]!
+          .where((t) => t != PriceTrack.used && t != PriceTrack.salvage)
+          .toSet();
+      if (slotTracks[k]!.isEmpty) slotTracks.remove(k);
+    }
+  }
+
   // 矛盾检测：指定品牌与仍在生效的 ban 冲突时请求用户澄清
   if (nextGpu == 'nv' && (ban.contains('nv') || ban.contains('nvidia'))) {
     return prev.copyWith(question: '你同时要求使用 N 卡又禁止了 N 卡，请确认要保留哪项');
@@ -1118,9 +1236,41 @@ AgentRequest mergeAndValidatePatch(AgentRequest prev, AgentPatch patch) {
     lock: lock,
     own: own,
     sw: sw,
+    slotTracks: slotTracks,
     scope: nextScope,
     question: clearQ ? null : '请补充你的大致预算（例如 6000 元），我就能立即为你测算方案',
   );
+}
+
+String? _normTrackSlot(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'cpu':
+    case '处理器':
+      return 'cpu';
+    case 'gpu':
+    case '显卡':
+      return 'gpu';
+    case 'mb':
+    case 'motherboard':
+    case '主板':
+      return 'motherboard';
+    case 'ram':
+    case '内存':
+      return 'ram';
+    case 'ssd':
+    case 'storage':
+    case '硬盘':
+    case '固态':
+      return 'storage';
+    case 'psu':
+    case '电源':
+      return 'psu';
+    case 'case':
+    case '机箱':
+      return 'case';
+    default:
+      return null;
+  }
 }
 
 /// App 侧保存的结构化会话状态与超轻短期记忆（支持 0-token 追问、预算协商、META 恢复与一键换回上一套）
@@ -1173,6 +1323,12 @@ class AgentSessionState {
     if (request.lock.isNotEmpty) ctx['lock'] = request.lock.toList();
     if (request.ban.isNotEmpty) ctx['ban'] = request.ban.toList();
     if (request.pref.isNotEmpty) ctx['pref'] = request.pref.toList();
+    if (request.slotTracks.isNotEmpty) {
+      ctx['tracks'] = {
+        for (final e in request.slotTracks.entries)
+          e.key: [for (final t in e.value) t.wire],
+      };
+    }
     if (pendingOffer != null) {
       ctx['offer'] = {
         'base': pendingOffer!.baseBudget,

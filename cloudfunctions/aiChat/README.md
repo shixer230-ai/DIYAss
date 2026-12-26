@@ -5,7 +5,8 @@
 - `general` / `reliability` / `parse`：原有整机分析与截图解析（普通用户每日 20 次，donator 每日 50 次）
 - `agent_parse`：极简自然语言需求/追问增量解析（`max_tokens: 320`，与 `agent_explain` 共享 AI 装机每日 Token 额度：普通用户 10 万 tokens/日，donator 30 万 tokens/日）
 - `agent_explain`：可选极简方案解说（`max_tokens: 192`，仅发送最终选定事实，不虚构价格和跑分）
-- `quotes`：**0 LLM Token** 批量定向核价（`market_quotes` 全局缓存 + `cloud_plans` 社区实付价 + 7 层防误抓联网抽价）
+- `quotes`：多轨实时核价（支持 `new / tray / used / salvage` 四轨 + DeepSeek 独立搜索 + 单次批量金额 ID 语义标注 + Huber/MAD/IQR 抗离群聚合 + 24h 动态异动切档；命中全局 `market_quotes` 共享缓存 0 Token，未命中计入每日 Token 账本）
+- `price_feedback`：用户实付价众包反馈（写隔离集合 `crowd_inbox` + UID HMAC 去标识 + 每日 10 件限频，不消耗 AI Token）
 - `chat_sync_list` / `chat_sync_save` / `chat_sync_delete`：AI 装机历史对话云端同步（服务端按登录 `uid` 强隔离，不消耗每日 AI 次数）
 
 ## 部署步骤（腾讯云开发控制台）

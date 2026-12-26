@@ -570,6 +570,81 @@ void main() {
       expect(find.text('AI 深度解说'), findsNothing);
     });
 
+    testWidgets('AI 聊天输入框具备真实磨砂模糊，且 GlassMoreMenuButton 风格与交互一致',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLightTheme(transparentBackground: false),
+          home: BuildAgentPage(gateway: _FakeGateway()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 底部聊天输入胶囊包裹在 GlassFrostedSurface + BackdropFilter 内
+      final composerGlass = find.ancestor(
+        of: find.byType(TextField),
+        matching: find.byType(GlassFrostedSurface),
+      );
+      expect(composerGlass, findsOneWidget);
+      final composerBlur = find.descendant(
+        of: composerGlass,
+        matching: find.byType(BackdropFilter),
+      );
+      expect(composerBlur, findsOneWidget);
+      expect(tester.widget<BackdropFilter>(composerBlur).enabled, isTrue);
+
+      // 共用三点菜单按钮展开统一液态玻璃浮层，触发回调并收起
+      var renamed = 0;
+      var disabledHit = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLightTheme(transparentBackground: false),
+          home: Scaffold(
+            appBar: AppBar(
+              actions: [
+                GlassMoreMenuButton(
+                  itemsBuilder: (_) => [
+                    GlassMenuAction(
+                      icon: Icons.drive_file_rename_outline_rounded,
+                      label: '重命名',
+                      onTap: () => renamed++,
+                    ),
+                    GlassMenuAction(
+                      icon: Icons.cloud_upload_outlined,
+                      label: '上传中…',
+                      enabled: false,
+                      onTap: () => disabledHit++,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(PopupMenuButton<String>), findsNothing);
+      await tester.tap(find.byTooltip('更多'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(GlassMenuPanel), findsOneWidget);
+      expect(find.text('重命名'), findsOneWidget);
+
+      // 禁用项点击不触发回调且不关闭菜单
+      await tester.tap(find.text('上传中…'));
+      await tester.pumpAndSettle();
+      expect(disabledHit, 0);
+      expect(find.byType(GlassMenuPanel), findsOneWidget);
+
+      // 点击可用项触发回调并自动收起浮层
+      await tester.tap(find.text('重命名'));
+      await tester.pumpAndSettle();
+      expect(renamed, 1);
+      expect(find.byType(GlassMenuPanel), findsNothing);
+    });
+
     test('computePlanDiff 准确识别配件替换、新增、移除、改价与总价变动', () {
       final before = BuildPlan(
         id: 'p1',

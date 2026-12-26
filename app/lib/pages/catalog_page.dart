@@ -6,8 +6,6 @@ import '../data/hardware_catalog.dart';
 import '../data/hardware_library.dart';
 import '../models/cloud_plan.dart';
 import '../models/hardware_spec.dart';
-import '../storage/hardware_catalog_store.dart';
-import '../storage/user_spec_store.dart';
 import '../theme/app_theme.dart';
 import 'catalog_detail_page.dart';
 import 'cloud_plan_detail_page.dart';
@@ -27,11 +25,20 @@ class CatalogPage extends StatefulWidget {
 
 class _CatalogPageState extends State<CatalogPage>
     with SingleTickerProviderStateMixin, AutomaticKeepAliveClientMixin {
-  final _userStore = UserSpecStore();
   final _searchController = TextEditingController();
-  List<HardwareSpec> _userSpecs = [];
-  List<HardwareSpec> _cloudSpecs = [];
-  List<HardwareSpec> _allSpecs = kHardwareCatalog;
+  LibrarySnapshot? _snapshot;
+  List<HardwareSpec> _userSpecs = const [];
+  List<HardwareSpec> _cloudSpecs = const [];
+  // 按快照版本缓存各品类品牌分组与「我的添加」分组，避免每次 build 重复过滤排序
+  int _groupedRevision = -1;
+  Map<String, List<({String brand, List<HardwareSpec> specs})>>
+      _categorySectionsCache = const {};
+  List<({String brand, List<HardwareSpec> specs})> _mineSectionsCache =
+      const [];
+  // 缓存当前搜索结果，避免开关筛选或父层重建重复扫描
+  String _cachedSearchQuery = '';
+  int _cachedSearchRevision = -1;
+  List<HardwareSpec> _cachedSearchResults = const [];
   bool _cloudSynced = false;
   String _query = '';
 
@@ -91,16 +98,30 @@ class _CatalogPageState extends State<CatalogPage>
   }
 
   Future<void> _load() async {
-    final specs = await _userStore.loadAll();
-    final cloud = await HardwareCatalogStore().load();
+    final snap = await HardwareLibraryRepository.instance.loadSnapshot();
     if (!mounted) return;
-    setState(() {
-      _userSpecs = specs;
-      _cloudSpecs = cloud;
-      _allSpecs = [...kHardwareCatalog, ...cloud, ...specs];
-    });
+    setState(() => _applySnapshot(snap));
     _refreshCloud();
     _loadCloudPlans();
+  }
+
+  void _applySnapshot(LibrarySnapshot snap) {
+    _snapshot = snap;
+    _userSpecs = snap.userSpecs;
+    _cloudSpecs = snap.cloudSpecs;
+    if (_groupedRevision != snap.revision) {
+      _groupedRevision = snap.revision;
+      final baseSpecs = [...kHardwareCatalog, ...snap.cloudSpecs];
+      final byCat = <String, List<HardwareSpec>>{};
+      for (final s in baseSpecs) {
+        byCat.putIfAbsent(s.category, () => <HardwareSpec>[]).add(s);
+      }
+      _categorySectionsCache = {
+        for (final c in _categories)
+          c: _brandSections(c, byCat[c] ?? const <HardwareSpec>[]),
+      };
+      _mineSectionsCache = _mineBrandSections();
+    }
   }
 
   /// 后台拉最新云端硬件并刷新（每次进入硬件库只同步一次）
@@ -108,12 +129,10 @@ class _CatalogPageState extends State<CatalogPage>
     if (_cloudSynced) return;
     _cloudSynced = true;
     await syncHardwareCatalogFromCloud();
-    final cloud = await HardwareCatalogStore().load();
+    final snap = await HardwareLibraryRepository.instance.loadSnapshot();
     if (!mounted) return;
-    setState(() {
-      _cloudSpecs = cloud;
-      _allSpecs = [...kHardwareCatalog, ...cloud, ..._userSpecs];
-    });
+    if (_snapshot?.revision == snap.revision) return;
+    setState(() => _applySnapshot(snap));
   }
 
   Future<void> _openDetail(
@@ -804,24 +823,24 @@ class _CatalogPageState extends State<CatalogPage>
           const SizedBox(width: 8),
           _likeButton(theme, p, liked),
           if (showOwnerMenu)
-            PopupMenuButton<String>(
+            GlassMoreMenuButton(
               tooltip: '更多',
-              onSelected: (v) {
-                if (v == 'republish') _republishCloudPlan(p);
-                if (v == 'delete') _deleteCloudPlan(p);
-              },
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  value: 'republish',
+              iconColor: theme.colorScheme.onSurfaceVariant,
+              width: 168,
+              itemsBuilder: (_) => [
+                GlassMenuAction(
+                  icon: Icons.cloud_upload_outlined,
+                  label: _republishing ? '重传中…' : '重传',
                   enabled: !_republishing,
-                  child: const Text('重传'),
+                  onTap: () => _republishCloudPlan(p),
                 ),
-                const PopupMenuItem(value: 'delete', child: Text('删除')),
+                GlassMenuAction(
+                  icon: Icons.delete_outline_rounded,
+                  label: '删除',
+                  isDestructive: true,
+                  onTap: () => _deleteCloudPlan(p),
+                ),
               ],
-              icon: Icon(
-                Icons.more_vert,
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
             ),
         ],
       ),
@@ -862,7 +881,20 @@ class _CatalogPageState extends State<CatalogPage>
   bool get _searching => _query.trim().isNotEmpty;
 
   List<HardwareSpec> get _searchResults {
-    return _allSpecs.where((s) => hardwareMatches(s, _query)).toList();
+    final rev = _snapshot?.revision ?? -2;
+    if (_cachedSearchQuery == _query && _cachedSearchRevision == rev) {
+      return _cachedSearchResults;
+    }
+    _cachedSearchQuery = _query;
+    _cachedSearchRevision = rev;
+    final snap = _snapshot;
+    if (snap != null) {
+      _cachedSearchResults = snap.catalogSearchIndex.search(_query);
+    } else {
+      _cachedSearchResults =
+          kHardwareCatalog.where((s) => hardwareMatches(s, _query)).toList();
+    }
+    return _cachedSearchResults;
   }
 
   @override
@@ -1036,7 +1068,7 @@ class _CatalogPageState extends State<CatalogPage>
   }
 
   Widget _buildMineTab(double topClearance) {
-    final sections = _mineBrandSections();
+    final sections = _mineSectionsCache;
     return ListView(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: EdgeInsets.fromLTRB(
@@ -1094,21 +1126,82 @@ class _CatalogPageState extends State<CatalogPage>
   }
 
   Widget _buildCategoryTab(String category, double topClearance) {
-    final specs = [...kHardwareCatalog, ..._cloudSpecs]
-        .where((s) => s.category == category)
-        .toList();
-    final sections = _brandSections(category, specs);
-    return ListView(
-      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      padding: EdgeInsets.fromLTRB(
-        12,
-        topClearance + 8,
-        12,
-        12 + bottomNavClearance(context),
+    final sections = _categorySectionsCache[category] ??
+        _brandSections(
+          category,
+          [...kHardwareCatalog, ..._cloudSpecs]
+              .where((s) => s.category == category)
+              .toList(),
+        );
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final groupDecoration = BoxDecoration(
+      color: scheme.surface.withValues(alpha: isDark ? 0.52 : 0.7),
+      borderRadius: BorderRadius.circular(kCardRadius),
+      border: Border.all(
+        color: isDark
+            ? Colors.white.withValues(alpha: 0.12)
+            : Colors.white.withValues(alpha: 0.72),
+        width: 0.75,
       ),
-      children: [
+    );
+    final bottomSpace = 12 + bottomNavClearance(context);
+
+    return CustomScrollView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      slivers: [
+        SliverToBoxAdapter(child: SizedBox(height: topClearance + 8)),
         for (final sec in sections)
-          _brandGroupCard(sec.brand, sec.specs, heroPrefix: 'spec_$category'),
+          SliverPadding(
+            key: ValueKey('cat_${category}_${sec.brand}'),
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            sliver: DecoratedSliver(
+              decoration: groupDecoration,
+              sliver: SliverList.builder(
+                itemCount: sec.specs.length + 2,
+                itemBuilder: (context, index) {
+                  if (index == 0) {
+                    return Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                      child: Text(
+                        sec.brand,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.bold,
+                          color: scheme.primary,
+                        ),
+                      ),
+                    );
+                  }
+                  if (index == sec.specs.length + 1) {
+                    return const SizedBox(height: 4);
+                  }
+                  final i = index - 1;
+                  final spec = sec.specs[i];
+                  final isLast = i == sec.specs.length - 1;
+                  final tile = _specTile(
+                    context,
+                    spec,
+                    heroKey: 'spec_${category}_${sec.brand}_${i}_${spec.id}',
+                    borderRadius: isLast
+                        ? const BorderRadius.vertical(
+                            bottom: Radius.circular(kCardRadius),
+                          )
+                        : null,
+                  );
+                  if (i == 0) return tile;
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Divider(indent: 16),
+                      tile,
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        SliverToBoxAdapter(child: SizedBox(height: bottomSpace)),
       ],
     );
   }
@@ -1149,10 +1242,14 @@ class _CatalogPageState extends State<CatalogPage>
     BuildContext context,
     HardwareSpec spec, {
     required String heroKey,
+    BorderRadius? borderRadius,
   }) {
     final theme = Theme.of(context);
     return Builder(
       builder: (rowCtx) => ListTile(
+        shape: borderRadius == null
+            ? null
+            : RoundedRectangleBorder(borderRadius: borderRadius),
         title: TextHero(
           tag: '${heroKey}_model',
           text: spec.model,

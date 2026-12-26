@@ -175,7 +175,7 @@ class AuthService extends ChangeNotifier {
       notifyListeners();
       _adoptNickname();
       _syncAvatar();
-      await refreshDonator();
+      unawaited(refreshDonator());
     } catch (_) {
       // 未登录/无网络，保持未登录
     }

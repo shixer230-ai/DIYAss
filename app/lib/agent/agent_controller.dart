@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math' as math;
 
 import '../ai/build_agent.dart' show AgentUpgradeRequiredException, parseAgentJson;
+import '../analysis/hardware_matcher.dart' show registerImmutableMatchIndex;
 import '../analysis/radar_axis.dart';
 import '../cloud/auth_service.dart';
 import '../cloud/cloud_app.dart';
@@ -12,6 +14,7 @@ import '../storage/market_price_store.dart';
 import '../utils/json_safe.dart';
 import 'agent_models.dart';
 import 'build_optimizer.dart';
+import 'compat_filter.dart';
 import 'feasibility_engine.dart';
 import 'plan_ranker.dart';
 import 'price_engine.dart';
@@ -82,15 +85,34 @@ class AgentTurnResult {
   bool get hasPlans => plans.isNotEmpty;
 }
 
-/// 云端 mode:'quotes' 返回的批量报价与内存代际行情指数
+/// 云端 mode:'quotes' 返回的批量多轨报价、内存代际指数与全品类分组大盘指数
 class CloudQuotesResult {
   const CloudQuotesResult({
     this.quotes = const [],
+    this.quotesV2 = const [],
     this.ramIndex = const {},
+    this.marketIndexes = const {},
+    this.usage,
   });
 
   final List<dynamic> quotes;
+  final List<dynamic> quotesV2;
   final Map<String, dynamic> ramIndex;
+  final Map<String, dynamic> marketIndexes;
+  final TokenUsageRecord? usage;
+}
+
+/// 可选众包行情反馈接口（与 AgentCloudGateway 解耦，零破坏测试桩）
+abstract class PriceFeedbackGateway {
+  Future<bool> submitPriceFeedback({
+    required String sku,
+    required String category,
+    required String model,
+    required PriceTrack track,
+    required double priceYuan,
+    String channel = 'other',
+    DateTime? orderDate,
+  });
 }
 
 /// 云端通信抽象层（解耦 CloudBase，便于单测与离线回归）
@@ -113,8 +135,8 @@ abstract class AgentCloudGateway {
   });
 }
 
-/// 生产环境网关：统一走单云函数 aiChat 的三个低 Token mode
-class CloudAgentGateway implements AgentCloudGateway {
+/// 生产环境网关：统一走单云函数 aiChat 的低 Token 多 mode 通道
+class CloudAgentGateway implements AgentCloudGateway, PriceFeedbackGateway {
   const CloudAgentGateway();
 
   @override
@@ -194,7 +216,7 @@ class CloudAgentGateway implements AgentCloudGateway {
       final res = await CloudApp.app.callFunction(
         name: 'aiChat',
         data: {
-          'v': 4,
+          'v': 2,
           'mode': 'quotes',
           'data': {
             'items': items,
@@ -202,6 +224,7 @@ class CloudAgentGateway implements AgentCloudGateway {
             'condition': 'new',
             'refresh': refresh,
             'includeRamIndex': includeRamIndex,
+            'includeMarketIndexes': true,
           },
         },
       );
@@ -210,12 +233,58 @@ class CloudAgentGateway implements AgentCloudGateway {
       final rawRamIdx = map['ramIndex'] is Map
           ? Map<String, dynamic>.from(map['ramIndex'] as Map)
           : const <String, dynamic>{};
+      final rawMarketIdx = map['marketIndexes'] is Map
+          ? Map<String, dynamic>.from(map['marketIndexes'] as Map)
+          : const <String, dynamic>{};
+      final usageMap = map['usage'] is Map
+          ? Map<String, dynamic>.from(map['usage'] as Map)
+          : null;
       return CloudQuotesResult(
         quotes: asList(map['q']),
+        quotesV2: asList(map['q2']),
         ramIndex: rawRamIdx,
+        marketIndexes: rawMarketIdx,
+        usage: usageMap == null ? null : TokenUsageRecord.fromApiJson(usageMap),
       );
     } catch (_) {
       return const CloudQuotesResult();
+    }
+  }
+
+  @override
+  Future<bool> submitPriceFeedback({
+    required String sku,
+    required String category,
+    required String model,
+    required PriceTrack track,
+    required double priceYuan,
+    String channel = 'other',
+    DateTime? orderDate,
+  }) async {
+    if (!CloudApp.isReady || !AuthService.instance.isLoggedIn) return false;
+    try {
+      final res = await CloudApp.app.callFunction(
+        name: 'aiChat',
+        data: {
+          'v': 2,
+          'mode': 'price_feedback',
+          'data': {
+            'sku': sku,
+            'category': category,
+            'model': model,
+            'track': track.wire,
+            'priceYuan': priceYuan,
+            'channel': channel,
+            'sourceKind': 'manual',
+            if (orderDate != null)
+              'orderDateMs': orderDate.millisecondsSinceEpoch,
+          },
+        },
+      );
+      final map = _extractMap(res);
+      return map['ok'] == true;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -248,6 +317,52 @@ class CloudAgentGateway implements AgentCloudGateway {
   }
 }
 
+/// 纯 Dart 顶层任务载体，供 Isolate.run 隔离执行 BuildOptimizer.search（零闭包捕获）
+class _SearchIsolateJob {
+  const _SearchIsolateJob({
+    required this.index,
+    required this.config,
+    required this.req,
+    required this.prices,
+    required this.lockedPartIds,
+    required this.previousPartIds,
+    required this.evaluationBudget,
+    required this.guaranteedSeeds,
+    required this.maxMidTotalYuan,
+    required this.radarCache,
+  });
+
+  final CatalogIndex index;
+  final OptimizerConfig config;
+  final AgentRequest req;
+  final PriceEngine prices;
+  final Map<String, String> lockedPartIds;
+  final Map<String, String> previousPartIds;
+  final int? evaluationBudget;
+  final List<FloorCandidate> guaranteedSeeds;
+  final int? maxMidTotalYuan;
+  final Map<String, RadarSummary> radarCache;
+}
+
+({OptimizerOutput output, Map<String, RadarSummary> radarCache})
+    _executeSearchInIsolate(_SearchIsolateJob job) {
+  // 在子 Isolate 内 O(1) 挂载已预建的不可变硬件匹配索引，避免重复构索引与正则扫描
+  registerImmutableMatchIndex(job.index.library, job.index.matchIndex);
+  final localCache = Map<String, RadarSummary>.of(job.radarCache);
+  final optimizer = BuildOptimizer(index: job.index, config: job.config);
+  final out = optimizer.search(
+    req: job.req,
+    prices: job.prices,
+    lockedPartIds: job.lockedPartIds,
+    previousPartIds: job.previousPartIds,
+    evaluationBudget: job.evaluationBudget,
+    sharedRadarCache: localCache,
+    guaranteedSeeds: job.guaranteedSeeds,
+    maxMidTotalYuan: job.maxMidTotalYuan,
+  );
+  return (output: out, radarCache: localCache);
+}
+
 /// DIYAss-Agent-1.1 主控制器：
 /// 先记忆后解析 + 8 级双通道对话路由 + 字段级容错 + 动态最低门槛协商 + 本地 160 次六维寻优
 class AgentController {
@@ -255,17 +370,22 @@ class AgentController {
     required List<HardwareSpec> library,
     Map<String, double> userPrices = const {},
     Map<String, PriceQuote> initialQuotes = const {},
+    Iterable<PriceQuote> initialTrackQuotes = const [],
     Map<String, RamMarketRate> initialRamRates = const {},
+    Map<String, MarketIndexRate> initialMarketIndexes = const {},
     AgentCloudGateway? gateway,
     OptimizerConfig optimizerConfig = const OptimizerConfig(),
     DateTime? now,
     this.persistMarketCache = true,
+    this.offloadSearch = false,
   })  : index = CatalogIndex(library),
         priceEngine = PriceEngine(
           library: library,
           userPrices: userPrices,
           initialQuotes: initialQuotes,
+          initialTrackQuotes: initialTrackQuotes,
           initialRamRates: initialRamRates,
+          initialMarketIndexes: initialMarketIndexes,
           now: now,
         ),
         _gateway = gateway ?? const CloudAgentGateway(),
@@ -286,9 +406,141 @@ class AgentController {
   final AgentCloudGateway _gateway;
   final OptimizerConfig _config;
   final bool persistMarketCache;
+  /// 是否将 160 组本地寻优卸载到独立 Isolate，保证 120Hz 思考加载动画零掉帧
+  final bool offloadSearch;
   final Map<String, RadarSummary> _radarCache = {};
 
-  /// 0-Token 同步云端实时内存行情（DDR4/DDR5 代际均价 + 主流代表内存），自动持久化供全站复用
+  Future<OptimizerOutput> _runSearch({
+    required AgentRequest req,
+    Map<String, String> lockedPartIds = const {},
+    Map<String, String> previousPartIds = const {},
+    int? evaluationBudget,
+    List<FloorCandidate> guaranteedSeeds = const [],
+    int? maxMidTotalYuan,
+  }) async {
+    if (!offloadSearch) {
+      final optimizer = BuildOptimizer(index: index, config: _config);
+      return optimizer.search(
+        req: req,
+        prices: priceEngine,
+        lockedPartIds: lockedPartIds,
+        previousPartIds: previousPartIds,
+        evaluationBudget: evaluationBudget,
+        sharedRadarCache: _radarCache,
+        guaranteedSeeds: guaranteedSeeds,
+        maxMidTotalYuan: maxMidTotalYuan,
+      );
+    }
+    final job = _SearchIsolateJob(
+      index: index,
+      config: _config,
+      req: req,
+      prices: priceEngine,
+      lockedPartIds: Map<String, String>.unmodifiable(lockedPartIds),
+      previousPartIds: Map<String, String>.unmodifiable(previousPartIds),
+      evaluationBudget: evaluationBudget,
+      guaranteedSeeds: List<FloorCandidate>.unmodifiable(guaranteedSeeds),
+      maxMidTotalYuan: maxMidTotalYuan,
+      radarCache: Map<String, RadarSummary>.unmodifiable(_radarCache),
+    );
+    final result = await _dispatchSearchIsolate(job);
+    _radarCache.addAll(result.radarCache);
+    return result.output;
+  }
+
+  static Future<({OptimizerOutput output, Map<String, RadarSummary> radarCache})>
+      _dispatchSearchIsolate(_SearchIsolateJob job) => Isolate.run(
+            () => _executeSearchInIsolate(job),
+            debugName: 'DIYAss.search',
+          );
+
+  static String _slotForCategory(String category) => switch (category) {
+        'CPU' => 'cpu',
+        '显卡' => 'gpu',
+        '主板' => 'motherboard',
+        '内存' => 'ram',
+        '硬盘' => 'storage',
+        '电源' => 'psu',
+        '机箱' => 'case',
+        _ => '',
+      };
+
+  Future<({List<PriceQuote> merged, Map<String, RamMarketRate> ramRates, bool changed})>
+      _applyCloudQuotesResult(CloudQuotesResult cloudRes) async {
+    final v2 = priceEngine.parseCloudQuotesV2(cloudRes.quotesV2);
+    final v2Ids = {for (final q in v2) q.partId};
+    final v1Fallback = priceEngine
+        .parseCloudQuotes(cloudRes.quotes)
+        .where((q) => !v2Ids.contains(q.partId))
+        .toList();
+    final merged = <PriceQuote>[...v2, ...v1Fallback];
+    final ramRates = priceEngine.parseCloudRamIndex(cloudRes.ramIndex);
+    final marketIndexes =
+        priceEngine.parseCloudMarketIndexes(cloudRes.marketIndexes);
+
+    var changed = false;
+    if (merged.isNotEmpty) {
+      priceEngine.mergeQuotes(merged);
+      changed = true;
+    }
+    if (ramRates.isNotEmpty && priceEngine.applyRamMarketRates(ramRates)) {
+      changed = true;
+    }
+    if (marketIndexes.isNotEmpty &&
+        priceEngine.applyMarketIndexes(marketIndexes)) {
+      changed = true;
+    }
+    if (changed) {
+      priceEngine.estimateMissing();
+      if (persistMarketCache) {
+        await MarketPriceStore.instance.saveCloudUpdate(
+          quotes: merged,
+          ramRates: ramRates,
+          marketIndexes: marketIndexes,
+        );
+      }
+    }
+    return (merged: merged, ramRates: ramRates, changed: changed);
+  }
+
+  /// 用户手动校准单件硬件实付/所见现价（「我看到现价 ¥XXX」），立刻生效并可选匿名贡献众包行情
+  Future<({PriceQuote quote, bool sharedToCloud})> overridePartPrice({
+    required String partId,
+    required PriceTrack track,
+    required double priceYuan,
+    String channel = 'other',
+    bool shareToCommunity = false,
+  }) async {
+    final q = priceEngine.setUserPriceOverride(
+      partId,
+      track: track,
+      priceYuan: priceYuan,
+    );
+    _radarCache.clear();
+    if (persistMarketCache) {
+      await MarketPriceStore.instance.setUserPriceOverride(
+        partId: partId,
+        track: track,
+        priceYuan: priceYuan,
+      );
+    }
+    var shared = false;
+    final spec = index.byId[partId]?.spec;
+    if (shareToCommunity && spec != null && _gateway is PriceFeedbackGateway) {
+      shared = await (_gateway as PriceFeedbackGateway).submitPriceFeedback(
+        sku: partId,
+        category: spec.category,
+        model: spec.model,
+        track: track,
+        priceYuan: priceYuan,
+        channel: channel,
+        orderDate: DateTime.now(),
+      );
+    }
+    return (quote: q, sharedToCloud: shared);
+  }
+
+  /// 0-Token 同步云端实时内存行情与全品类大盘指数，自动持久化供全站复用
   Future<({int updatedSkus, Map<String, RamMarketRate> ramRates})>
       syncRamMarket({bool forceRefresh = true}) async {
     const repRamIds = [
@@ -309,6 +561,7 @@ class AgentController {
         'category': part.category,
         'brand': part.brand,
         'model': part.model,
+        'tracks': const ['new'],
         if (q.isKnown && !q.estimated) 'refFen': q.midFen,
       });
     }
@@ -318,25 +571,8 @@ class AgentController {
       refresh: forceRefresh,
       includeRamIndex: true,
     );
-    final merged = priceEngine.parseCloudQuotes(cloudRes.quotes);
-    final ramRates = priceEngine.parseCloudRamIndex(cloudRes.ramIndex);
-
-    if (merged.isNotEmpty) {
-      priceEngine.mergeQuotes(merged);
-    }
-    if (ramRates.isNotEmpty) {
-      priceEngine.applyRamMarketRates(ramRates);
-    }
-    if (merged.isNotEmpty || ramRates.isNotEmpty) {
-      priceEngine.estimateMissing();
-      if (persistMarketCache) {
-        await MarketPriceStore.instance.saveCloudUpdate(
-          quotes: merged,
-          ramRates: ramRates,
-        );
-      }
-    }
-    return (updatedSkus: merged.length, ramRates: ramRates);
+    final applied = await _applyCloudQuotesResult(cloudRes);
+    return (updatedSkus: applied.merged.length, ramRates: applied.ramRates);
   }
 
   static String newSessionId() {
@@ -780,6 +1016,7 @@ class AgentController {
             addSets: finalPatch.addSets,
             delSets: finalPatch.delSets,
             clearFields: finalPatch.clearFields,
+            trackOverrides: finalPatch.trackOverrides,
             reply: finalPatch.reply,
             metaPrefix: finalPatch.metaPrefix,
           );
@@ -847,6 +1084,7 @@ class AgentController {
         addSets: effectivePatch.addSets,
         delSets: effectivePatch.delSets,
         clearFields: effectivePatch.clearFields,
+        trackOverrides: effectivePatch.trackOverrides,
         reply: effectivePatch.reply,
         metaPrefix: effectivePatch.metaPrefix,
       );
@@ -880,17 +1118,46 @@ class AgentController {
     };
 
     // ===== A. 动态最低可行门槛与预算协商（先提交确认需求，再判断预算是否够用）=====
-    final floors = FeasibilityEngine.computeFloors(
+    var floors = FeasibilityEngine.computeFloors(
       req: req,
       index: index,
       prices: priceEngine,
       lockedPartIds: lockedIds,
     );
-    final decision = BudgetNegotiator.decide(
+    var decision = BudgetNegotiator.decide(
       req: req,
       floors: floors,
       sessionRev: session.rev + 1,
     );
+
+    // 若用户指定严格单轨（如「CPU 只要散片」或「显卡只要二手」）导致冷启动本地无报价，先拉一轮云端该轨行情再重测门槛
+    if (decision.status == NegotiationStatus.impossible &&
+        enableCloudQuotes &&
+        req.slotTracks.isNotEmpty) {
+      final prefetchItems = _buildTrackPrefetchItems(req);
+      if (prefetchItems.isNotEmpty) {
+        emit(TraceStepKind.quotes, '检索指定成色行情', '正在拉取所选成色轨近期参考价');
+        final preRes = await _gateway.fetchQuotes(
+          items: prefetchItems,
+          includeRamIndex: true,
+        );
+        if (preRes.usage != null) usage = usage + preRes.usage!;
+        final applied = await _applyCloudQuotesResult(preRes);
+        if (applied.changed) {
+          floors = FeasibilityEngine.computeFloors(
+            req: req,
+            index: index,
+            prices: priceEngine,
+            lockedPartIds: lockedIds,
+          );
+          decision = BudgetNegotiator.decide(
+            req: req,
+            floors: floors,
+            sessionRev: session.rev + 1,
+          );
+        }
+      }
+    }
 
     if (decision.status == NegotiationStatus.needsBudgetIncrease) {
       final msg = _cleanCopy(decision.shortfallMessage ?? '当前预算低于最低整机门槛');
@@ -950,14 +1217,11 @@ class AgentController {
 
     // ===== B. 阶段 A：本地粗搜（注入保底门槛种子，确保可行需求绝不返回空）=====
     if (_radarCache.length > 256) _radarCache.clear();
-    final optimizer = BuildOptimizer(index: index, config: _config);
-    var stageA = optimizer.search(
+    var stageA = await _runSearch(
       req: searchReq,
-      prices: priceEngine,
       lockedPartIds: lockedIds,
       previousPartIds: prevIds,
       evaluationBudget: math.min(120, _config.maxEvaluations),
-      sharedRadarCache: _radarCache,
       guaranteedSeeds: decision.guaranteedSeeds,
     );
     var totalEvaluated = stageA.evaluatedCount;
@@ -1015,13 +1279,11 @@ class AgentController {
         }
 
         if (candidateCap != null && candidateCap < prevPlanYuan) {
-          final tightened = optimizer.search(
+          final tightened = await _runSearch(
             req: searchReq,
-            prices: priceEngine,
             lockedPartIds: lockedIds,
             previousPartIds: prevIds,
             evaluationBudget: math.min(120, _config.maxEvaluations),
-            sharedRadarCache: _radarCache,
             guaranteedSeeds: decision.guaranteedSeeds,
             maxMidTotalYuan: candidateCap,
           );
@@ -1050,7 +1312,7 @@ class AgentController {
       '已完成 ${stageA.evaluatedCount} 组搭配与兼容性校验',
     );
 
-    // ===== C. 阶段 B：云端定向核价（0 LLM Token）=====
+    // ===== C. 阶段 B：云端多轨定向核价（缓存命中 0 Token，未命中单次批量标注）=====
     var finalOutput = stageA;
     if (enableCloudQuotes) {
       final refreshIds = priceEngine.selectRefreshIds(
@@ -1064,6 +1326,8 @@ class AgentController {
           ...stageA.pool.allShortlistedIds,
         ],
         explorationIds: stageA.pool.explorationIds,
+        tracksFor: (spec) =>
+            searchReq.allowedTracksForSlot(_slotForCategory(spec.category)),
       );
 
       if (refreshIds.isNotEmpty) {
@@ -1071,59 +1335,52 @@ class AgentController {
         for (final id in refreshIds) {
           final part = index.byId[id];
           if (part == null) continue;
-          final q = priceEngine.quoteOf(id);
+          final slot = _slotForCategory(part.category);
+          final allowed = slot.isEmpty ? null : searchReq.allowedTracksForSlot(slot);
+          final tracks = PriceEngine.defaultSearchTracksFor(
+            part.spec,
+            allowedTracks: allowed,
+          );
+          final q = priceEngine.quoteFor(id, allowedTracks: allowed);
+          final fallbackBase = q.isKnown ? q : priceEngine.quoteOf(id);
           reqItems.add({
             'id': part.id,
             'category': part.category,
             'brand': part.brand,
             'model': part.model,
-            if (q.isKnown && !q.estimated) 'refFen': q.midFen,
+            'tracks': [for (final t in tracks) t.wire],
+            if (fallbackBase.isKnown && !fallbackBase.estimated)
+              'refFen': fallbackBase.midFen,
           });
         }
         final cloudRes = await _gateway.fetchQuotes(
           items: reqItems,
           includeRamIndex: true,
         );
-        final merged = priceEngine.parseCloudQuotes(cloudRes.quotes);
-        final ramRates = priceEngine.parseCloudRamIndex(cloudRes.ramIndex);
-        final ramChanged = ramRates.isNotEmpty &&
-            priceEngine.applyRamMarketRates(ramRates);
-        if (merged.isNotEmpty) {
-          priceEngine.mergeQuotes(merged);
-        }
-        if (merged.isNotEmpty || ramChanged) {
-          priceEngine.estimateMissing();
-          if (persistMarketCache) {
-            await MarketPriceStore.instance.saveCloudUpdate(
-              quotes: merged,
-              ramRates: ramRates,
-            );
-          }
+        if (cloudRes.usage != null) usage = usage + cloudRes.usage!;
+        final applied = await _applyCloudQuotesResult(cloudRes);
+        if (applied.changed) {
           emit(
             TraceStepKind.quotes,
             '核对近期参考价',
             '已核对 ${reqItems.length} 款候选配件行情',
           );
 
-          var stageB = optimizer.search(
+          var stageB = await _runSearch(
             req: searchReq,
-            prices: priceEngine,
             lockedPartIds: lockedIds,
             previousPartIds: prevIds,
             evaluationBudget: 40,
-            sharedRadarCache: _radarCache,
             guaranteedSeeds: decision.guaranteedSeeds,
             maxMidTotalYuan: activeMidCapYuan,
           );
           totalEvaluated += stageB.evaluatedCount;
           if (stageB.selected.isEmpty && activeMidCapYuan != null) {
-            stageB = optimizer.search(
+            stageB = await _runSearch(
               req: searchReq,
-              prices: priceEngine,
               lockedPartIds: lockedIds,
               previousPartIds: prevIds,
               evaluationBudget: 40,
-              sharedRadarCache: _radarCache,
               guaranteedSeeds: decision.guaranteedSeeds,
             );
             totalEvaluated += stageB.evaluatedCount;
@@ -1469,14 +1726,11 @@ class AgentController {
     required TokenUsageRecord usage,
     void Function(AgentTraceStep step)? onTrace,
   }) async {
-    final optimizer = BuildOptimizer(index: index, config: _config);
     final prevIds = _extractPartIds(targetSession.currentPlan);
-    final out = optimizer.search(
+    final out = await _runSearch(
       req: targetSession.request,
-      prices: priceEngine,
       previousPartIds: prevIds,
       evaluationBudget: 80,
-      sharedRadarCache: _radarCache,
     );
     final exp = out.selected.isEmpty
         ? null
@@ -1615,6 +1869,44 @@ class AgentController {
       'facts': facts,
       'warn': p.warnings.take(2).toList(),
     };
+  }
+
+  List<Map<String, dynamic>> _buildTrackPrefetchItems(AgentRequest req) {
+    final out = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    final budget = (req.budget ?? 6000).toDouble();
+
+    void addSlot(String slot, List<IndexedPart> pool, double budgetFactor, int limit) {
+      final tracks = req.slotTracks[slot];
+      if (tracks == null || tracks.isEmpty) return;
+      final candidates = pool.where((p) {
+        final baseQ = priceEngine.quoteOf(p.id);
+        final scaled = baseQ.isKnown ? baseQ.midYuan * budgetFactor : 0.0;
+        return !baseQ.isKnown || scaled <= budget * 0.85;
+      }).toList()
+        ..sort((a, b) => ((b.releaseYear ?? 2020)).compareTo(a.releaseYear ?? 2020));
+      var added = 0;
+      for (final p in candidates) {
+        if (added >= limit || out.length >= 12) break;
+        if (!seen.add(p.id)) continue;
+        final baseQ = priceEngine.quoteOf(p.id);
+        out.add({
+          'id': p.id,
+          'category': p.category,
+          'brand': p.brand,
+          'model': p.model,
+          'tracks': [for (final t in tracks.take(2)) t.wire],
+          if (baseQ.isKnown && !baseQ.estimated) 'refFen': baseQ.midFen,
+        });
+        added++;
+      }
+    }
+
+    addSlot('cpu', index.cpus, 0.85, 3);
+    addSlot('gpu', index.gpus, 0.72, 3);
+    addSlot('motherboard', index.motherboards, 0.75, 3);
+    addSlot('ram', index.rams, 0.75, 3);
+    return out;
   }
 
   String _cleanCopy(String s) {

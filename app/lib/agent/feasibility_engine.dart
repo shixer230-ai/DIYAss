@@ -129,14 +129,18 @@ class FeasibilityEngine {
     required PriceEngine prices,
     required Map<String, String> lockedPartIds,
   }) {
-    final allowSalvage = origReq.allowSalvage;
-    final salvageCooler = allowSalvage && (origReq.budget ?? 6000) <= 1800;
+    final salvageCooler = origReq.allowSalvage && (origReq.budget ?? 6000) <= 1800;
+
+    PriceQuote slotQuote(String slot, IndexedPart p) => prices.quoteFor(
+          p.id,
+          allowedTracks: origReq.allowedTracksForSlot(slot),
+        );
 
     int costFen(String slot, IndexedPart p) =>
-        req.own.contains(slot) ? 0 : prices.quoteOf(p.id).midFen;
+        req.own.contains(slot) ? 0 : slotQuote(slot, p).midFen;
 
     bool hasPrice(String slot, IndexedPart p) =>
-        req.own.contains(slot) || prices.quoteOf(p.id).isKnown;
+        req.own.contains(slot) || slotQuote(slot, p).isKnown;
 
     bool lockOk(String slot, IndexedPart p) =>
         !req.lock.contains(slot) ||
@@ -145,7 +149,7 @@ class FeasibilityEngine {
 
     // 1) 按成本升序筛出满足硬约束的各槽位候选
     final cpus = index.cpus.where((c) {
-      if (!allowSalvage && c.isSalvage) return false;
+      if (!origReq.allowsSalvageForSlot('cpu') && c.isSalvage) return false;
       if (!lockOk('cpu', c) || !hasPrice('cpu', c)) return false;
       if (!requireDiscrete && !c.hasIgpu) return false;
       if (req.cpuVendor != null && c.vendorKey != req.cpuVendor) return false;
@@ -163,7 +167,7 @@ class FeasibilityEngine {
 
     final gpus = requireDiscrete
         ? (index.gpus.where((g) {
-            if (!allowSalvage && g.isSalvage) return false;
+            if (!origReq.allowsSalvageForSlot('gpu') && g.isSalvage) return false;
             if (!lockOk('gpu', g) || !hasPrice('gpu', g)) return false;
             if (req.gpuVendor != null &&
                 req.gpuVendor != 'igpu' &&
@@ -193,14 +197,14 @@ class FeasibilityEngine {
     if (requireDiscrete && gpus.isEmpty) return null;
 
     final mbs = index.motherboards.where((m) {
-      if (!allowSalvage && m.isSalvage) return false;
+      if (!origReq.allowsSalvageForSlot('motherboard') && m.isSalvage) return false;
       return lockOk('motherboard', m) && hasPrice('motherboard', m);
     }).toList()
       ..sort((a, b) =>
           costFen('motherboard', a).compareTo(costFen('motherboard', b)));
 
     final rams = index.rams.where((r) {
-      if (!allowSalvage && r.isSalvage) return false;
+      if (!origReq.allowsSalvageForSlot('ram') && r.isSalvage) return false;
       if (!lockOk('ram', r) || !hasPrice('ram', r)) return false;
       if (req.exactRamGb != null && r.ramGb != req.exactRamGb) return false;
       if (req.exactRamGb == null &&
@@ -213,7 +217,7 @@ class FeasibilityEngine {
       ..sort((a, b) => costFen('ram', a).compareTo(costFen('ram', b)));
 
     final ssds = index.storages.where((s) {
-      if (!allowSalvage && s.isSalvage) return false;
+      if (!origReq.allowsSalvageForSlot('storage') && s.isSalvage) return false;
       if (!lockOk('storage', s) || !hasPrice('storage', s)) return false;
       if (req.exactSsdGb != null &&
           ((s.ssdGb ?? 0) - req.exactSsdGb!).abs() > 128) {
@@ -229,13 +233,13 @@ class FeasibilityEngine {
       ..sort((a, b) => costFen('storage', a).compareTo(costFen('storage', b)));
 
     final psus = index.psus.where((p) {
-      if (!allowSalvage && p.isSalvage) return false;
+      if (!origReq.allowsSalvageForSlot('psu') && p.isSalvage) return false;
       return lockOk('psu', p) && hasPrice('psu', p);
     }).toList()
       ..sort((a, b) => costFen('psu', a).compareTo(costFen('psu', b)));
 
     final cases = index.cases.where((c) {
-      if (!allowSalvage && c.isSalvage) return false;
+      if (!origReq.allowsSalvageForSlot('case') && c.isSalvage) return false;
       return lockOk('case', c) && hasPrice('case', c);
     }).toList()
       ..sort((a, b) => costFen('case', a).compareTo(costFen('case', b)));
@@ -386,13 +390,13 @@ class FeasibilityEngine {
 
           if (best != null && totalMidFen >= best.midFen) continue;
 
-          final totalHighFen = (req.own.contains('cpu') ? 0 : prices.quoteOf(cpu.id).highFen) +
-              (gpu == null || req.own.contains('gpu') ? 0 : prices.quoteOf(gpu.id).highFen) +
-              (req.own.contains('motherboard') ? 0 : prices.quoteOf(mb.id).highFen) +
-              (req.own.contains('ram') ? 0 : prices.quoteOf(pickedRam.id).highFen) +
-              (req.own.contains('storage') ? 0 : prices.quoteOf(cheapestSsd.id).highFen) +
-              (req.own.contains('psu') ? 0 : prices.quoteOf(pickedPsu.id).highFen) +
-              (req.own.contains('case') ? 0 : prices.quoteOf(pickedCase.id).highFen) +
+          final totalHighFen = (req.own.contains('cpu') ? 0 : slotQuote('cpu', cpu).highFen) +
+              (gpu == null || req.own.contains('gpu') ? 0 : slotQuote('gpu', gpu).highFen) +
+              (req.own.contains('motherboard') ? 0 : slotQuote('motherboard', mb).highFen) +
+              (req.own.contains('ram') ? 0 : slotQuote('ram', pickedRam).highFen) +
+              (req.own.contains('storage') ? 0 : slotQuote('storage', cheapestSsd).highFen) +
+              (req.own.contains('psu') ? 0 : slotQuote('psu', pickedPsu).highFen) +
+              (req.own.contains('case') ? 0 : slotQuote('case', pickedCase).highFen) +
               finalCooler.preset.highYuan * 100;
 
           final plan = assembleBuildPlan(
@@ -407,6 +411,7 @@ class FeasibilityEngine {
             cooler: finalCooler,
             priceEngine: prices,
             ownedSlots: req.own,
+            req: origReq,
           );
 
           best = FloorCandidate(

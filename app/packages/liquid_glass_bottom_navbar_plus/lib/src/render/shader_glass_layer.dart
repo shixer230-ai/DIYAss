@@ -62,11 +62,45 @@ class _ShaderGlassLayerState extends State<ShaderGlassLayer> {
   /// layout and fed to [LiquidGlassUniforms.pack].
   Offset _origin = Offset.zero;
   bool _syncScheduled = false;
+  bool _originSyncedOnce = false;
+  Animation<double>? _routeAnimation;
+  GlassField? _lastPackedField;
+  LiquidGlassSettings? _lastPackedSettings;
+  Offset? _lastPackedOrigin;
+  Size? _lastPackedScreen;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _scheduleSyncOrigin();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextAnim = ModalRoute.of(context)?.animation;
+    if (nextAnim != _routeAnimation) {
+      _routeAnimation?.removeStatusListener(_onRouteStatus);
+      _routeAnimation = nextAnim;
+      _routeAnimation?.addStatusListener(_onRouteStatus);
+    }
+    _scheduleSyncOrigin();
+  }
+
+  void _onRouteStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed) {
+      _scheduleSyncOrigin();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ShaderGlassLayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.field != widget.field ||
+        oldWidget.borderRadius != widget.borderRadius) {
+      _scheduleSyncOrigin();
+    }
   }
 
   void _scheduleSyncOrigin() {
@@ -83,9 +117,15 @@ class _ShaderGlassLayerState extends State<ShaderGlassLayer> {
   // settles after the first frame instead of looping.
   void _syncOrigin() {
     if (!mounted) return;
+    final status = _routeAnimation?.status;
+    final transitioning = status == AnimationStatus.forward ||
+        status == AnimationStatus.reverse;
     final box = context.findRenderObject() as RenderBox?;
     if (box == null || !box.hasSize) return;
     final origin = box.localToGlobal(Offset.zero);
+    if (!transitioning) {
+      _originSyncedOnce = true;
+    }
     if (origin != _origin) setState(() => _origin = origin);
   }
 
@@ -124,15 +164,17 @@ class _ShaderGlassLayerState extends State<ShaderGlassLayer> {
 
   @override
   void dispose() {
+    _routeAnimation?.removeStatusListener(_onRouteStatus);
+    _routeAnimation = null;
     _shader?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    // The painted offset is only known after layout; re-check once per frame
-    // and repack only if the bar moved.
-    _scheduleSyncOrigin();
+    if (!_originSyncedOnce) {
+      _scheduleSyncOrigin();
+    }
 
     final shader = _shader;
     if (shader == null || _failed) {
@@ -145,13 +187,23 @@ class _ShaderGlassLayerState extends State<ShaderGlassLayer> {
     }
 
     final screen = MediaQuery.sizeOf(context);
-    LiquidGlassUniforms.pack(
-      shader,
-      widget.field,
-      widget.settings,
-      _origin,
-      screen,
-    );
+    final needsPack = _lastPackedField != widget.field ||
+        _lastPackedSettings != widget.settings ||
+        _lastPackedOrigin != _origin ||
+        _lastPackedScreen != screen;
+    if (needsPack) {
+      LiquidGlassUniforms.pack(
+        shader,
+        widget.field,
+        widget.settings,
+        _origin,
+        screen,
+      );
+      _lastPackedField = widget.field;
+      _lastPackedSettings = widget.settings;
+      _lastPackedOrigin = _origin;
+      _lastPackedScreen = screen;
+    }
 
     // The frosted blur is done *inside* the shader (it samples the full,
     // un-clipped backdrop), so we don't compose an ImageFilter.blur here:

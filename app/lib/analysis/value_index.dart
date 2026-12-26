@@ -47,9 +47,11 @@ class PlanValue {
   });
 }
 
+final RegExp _benchNumberRe = RegExp(r'\d[\d,]*\.?\d*');
+
 /// 把「约 16900」这类字符串解析成数字；失败返回 null
 double? parseBench(String value) {
-  final m = RegExp(r'\d[\d,]*\.?\d*').firstMatch(value);
+  final m = _benchNumberRe.firstMatch(value);
   if (m == null) return null;
   return double.tryParse(m.group(0)!.replaceAll(',', ''));
 }

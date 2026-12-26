@@ -35,9 +35,11 @@ bin/
 *.iml
 
 # 云函数部署产物（zip 由 index.js + package.json 打包生成，不入库）
+cloudfunctions/*/*.zip
 cloudfunctions/aiChat/aiChat.zip
 cloudfunctions/publishHardware/publishHardware.zip
 cloudfunctions/publishPlan/publishPlan.zip
+cloudfunctions/refreshMarket/refreshMarket.zip
 cloudfunctions/verifyDonation/verifyDonation.zip
 
 # Android Gradle 构建产物（assembleRelease 生成，不入库）

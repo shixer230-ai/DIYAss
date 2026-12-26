@@ -22,6 +22,8 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   int _index = 0;
+  // 仅挂载已访问过的 Tab，冷启动首帧跳过其余三个重型页的加载与云请求，切入后保活状态
+  final Set<int> _visited = {0};
 
   @override
   void initState() {
@@ -45,7 +47,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   /// 必须即时切换，淡入过渡会让底部玻璃导航背后的内容短暂露白
   void _switchTo(int i) {
     if (i == _index) return;
-    setState(() => _index = i);
+    setState(() {
+      _index = i;
+      _visited.add(i);
+    });
     if (i == 3) {
       unawaited(AuthService.instance.refreshDonatorIfNeeded());
     }
@@ -53,7 +58,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   /// 「我的」页导入图片成功后跳过来：切到清单 tab，再通知清单页切到整机方案分段
   void _openPlanTab() {
-    setState(() => _index = 0);
+    setState(() {
+      _index = 0;
+      _visited.add(0);
+    });
     PlanTabRequest.request();
   }
 
@@ -64,15 +72,43 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final navLabel = theme.textTheme.labelSmall ?? const TextStyle();
     final safeBottom = MediaQuery.viewPaddingOf(context).bottom;
     final pages = [
-      HeroMode(enabled: _index == 0, child: ListPlanPage(isActive: _index == 0)),
-      HeroMode(enabled: _index == 1, child: AnalysisPage(isActive: _index == 1)),
-      HeroMode(
-        enabled: _index == 2,
-        child: CatalogPage(onOpenPlanTab: _openPlanTab),
+      TickerMode(
+        key: const ValueKey('tab-list-plan'),
+        enabled: _index == 0,
+        child: HeroMode(
+          enabled: _index == 0,
+          child: ListPlanPage(isActive: _index == 0),
+        ),
       ),
-      HeroMode(
+      TickerMode(
+        key: const ValueKey('tab-analysis'),
+        enabled: _index == 1,
+        child: _visited.contains(1)
+            ? HeroMode(
+                enabled: _index == 1,
+                child: AnalysisPage(isActive: _index == 1),
+              )
+            : const SizedBox.shrink(),
+      ),
+      TickerMode(
+        key: const ValueKey('tab-catalog'),
+        enabled: _index == 2,
+        child: _visited.contains(2)
+            ? HeroMode(
+                enabled: _index == 2,
+                child: CatalogPage(onOpenPlanTab: _openPlanTab),
+              )
+            : const SizedBox.shrink(),
+      ),
+      TickerMode(
+        key: const ValueKey('tab-profile'),
         enabled: _index == 3,
-        child: ProfilePage(onOpenPlanTab: _openPlanTab),
+        child: _visited.contains(3)
+            ? HeroMode(
+                enabled: _index == 3,
+                child: ProfilePage(onOpenPlanTab: _openPlanTab),
+              )
+            : const SizedBox.shrink(),
       ),
     ];
     return Scaffold(

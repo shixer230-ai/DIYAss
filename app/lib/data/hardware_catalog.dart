@@ -25,16 +25,100 @@ String brandGroupOf(String category, String brand) {
   return '其它';
 }
 
+final RegExp _searchWhitespaceRe = RegExp(r'\s+');
+
+/// 预处理后的搜索词（单次分词去空，避免在遍历数百条硬件时反复执行正则）
+class PreparedHardwareQuery {
+  PreparedHardwareQuery._(this.lower, this.compact);
+
+  factory PreparedHardwareQuery.fromInput(String query) {
+    final lower = query.trim().toLowerCase();
+    final compact = lower.isEmpty
+        ? ''
+        : lower.replaceAll(_searchWhitespaceRe, '');
+    return PreparedHardwareQuery._(lower, compact);
+  }
+
+  final String lower;
+  final String compact;
+
+  bool get isEmpty => lower.isEmpty;
+}
+
+class _PreparedSearchRow {
+  _PreparedSearchRow(this.spec) {
+    final lowerList = <String>[];
+    final compactList = <String>[];
+
+    void addField(String text) {
+      final lower = text.toLowerCase();
+      lowerList.add(lower);
+      compactList.add(lower.replaceAll(_searchWhitespaceRe, ''));
+    }
+
+    addField(spec.model);
+    addField(spec.brand);
+    addField(spec.category);
+    for (final s in spec.specs) {
+      addField(s.label);
+      addField(s.value);
+    }
+    for (final b in spec.benchmarks) {
+      addField(b.label);
+      addField(b.value);
+    }
+
+    _lowerFields = List<String>.unmodifiable(lowerList);
+    _compactFields = List<String>.unmodifiable(compactList);
+  }
+
+  final HardwareSpec spec;
+  late final List<String> _lowerFields;
+  late final List<String> _compactFields;
+
+  bool matches(PreparedHardwareQuery q) {
+    if (q.isEmpty) return false;
+    final lower = q.lower;
+    final compact = q.compact;
+    final len = _lowerFields.length;
+    for (var i = 0; i < len; i++) {
+      if (_lowerFields[i].contains(lower)) return true;
+      if (compact.isNotEmpty && _compactFields[i].contains(compact)) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+/// 硬件关键词搜索预建索引（按字段隔离预处理，不跨字段误命中，与 hardwareMatches 严格等价）
+class HardwareSearchIndex {
+  HardwareSearchIndex(List<HardwareSpec> specs)
+      : _rows = List<_PreparedSearchRow>.unmodifiable([
+          for (final s in specs) _PreparedSearchRow(s),
+        ]);
+
+  final List<_PreparedSearchRow> _rows;
+
+  List<HardwareSpec> search(String query) {
+    final q = PreparedHardwareQuery.fromInput(query);
+    if (q.isEmpty) return const [];
+    return [
+      for (final row in _rows)
+        if (row.matches(q)) row.spec,
+    ];
+  }
+}
+
 /// 关键词搜索：型号 / 品牌 / 品类 / 参数 / 跑分里包含关键词即命中（不区分大小写，忽略空格差异）
 bool hardwareMatches(HardwareSpec spec, String query) {
-  final q = query.trim().toLowerCase();
+  final q = PreparedHardwareQuery.fromInput(query);
   if (q.isEmpty) return false;
-  final qCompact = q.replaceAll(RegExp(r'\s+'), '');
   bool hit(String text) {
     final lower = text.toLowerCase();
-    if (lower.contains(q)) return true;
-    return qCompact.isNotEmpty &&
-        lower.replaceAll(RegExp(r'\s+'), '').contains(qCompact);
+    if (lower.contains(q.lower)) return true;
+    return q.compact.isNotEmpty &&
+        lower.replaceAll(_searchWhitespaceRe, '').contains(q.compact);
   }
 
   if (hit(spec.model) || hit(spec.brand) || hit(spec.category)) return true;

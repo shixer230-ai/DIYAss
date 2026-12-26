@@ -30,8 +30,9 @@ class RadarChartPage extends StatefulWidget {
 class _RadarChartPageState extends State<RadarChartPage>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
-  late final Animation<double> _grow;
+  late final CurvedAnimation _grow;
   late final RadarSummary _summary;
+  final _RadarLabelCache _labelCache = _RadarLabelCache();
   int _tab = 0;
 
   /// 当前板块对应的轴：0 = 性能六维，1 = 场景六维
@@ -57,6 +58,8 @@ class _RadarChartPageState extends State<RadarChartPage>
 
   @override
   void dispose() {
+    _labelCache.dispose();
+    _grow.dispose();
     _controller.dispose();
     super.dispose();
   }
@@ -127,18 +130,35 @@ class _RadarChartPageState extends State<RadarChartPage>
               const SizedBox(height: 8),
               SizedBox(
                 height: 360,
-                child: AnimatedBuilder(
-                  animation: _grow,
-                  builder: (context, _) => CustomPaint(
-                    size: Size.infinite,
-                    painter: _RadarPainter(
-                      axes: _currentAxes,
-                      progress: _grow.value,
-                      scheme: theme.colorScheme,
-                      colors: context.appColors,
-                      textTheme: theme.textTheme,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    // 静态网格与同价均衡参考虚线层：生长动画 168 帧内零重绘
+                    RepaintBoundary(
+                      child: CustomPaint(
+                        size: Size.infinite,
+                        painter: _RadarGridPainter(
+                          axes: _currentAxes,
+                          scheme: theme.colorScheme,
+                        ),
+                      ),
                     ),
-                  ),
+                    // 动态数据多边形与计数标签层：直接由 CustomPainter.repaint 驱动，跳过 Widget 重建
+                    RepaintBoundary(
+                      child: CustomPaint(
+                        size: Size.infinite,
+                        painter: _RadarDataPainter(
+                          axes: _currentAxes,
+                          animation: _grow,
+                          scheme: theme.colorScheme,
+                          colors: context.appColors,
+                          textTheme: theme.textTheme,
+                          textScaler: MediaQuery.textScalerOf(context),
+                          labelCache: _labelCache,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
               AnimatedSwitcher(
@@ -659,21 +679,101 @@ class _RadarChartPageState extends State<RadarChartPage>
   }
 }
 
-/// 雷达图画笔：网格环 + 轴线 + 数据多边形（随 progress 从中心长出）+ 顶点 + 标签
-class _RadarPainter extends CustomPainter {
-  _RadarPainter({
+/// 雷达图标签 TextPainter 生命周期缓存：仅在文案或样式变化时重新 layout，并在页面销毁时释放底层 Paragraph
+class _RadarLabelCache {
+  final Map<String, ({String text, TextStyle? titleStyle, TextStyle? rawStyle, TextScaler scaler, TextPainter painter})>
+      _axisLabels = {};
+  final Map<String, ({String text, TextStyle? style, TextScaler scaler, TextPainter painter})>
+      _overLabels = {};
+
+  TextPainter axisLabel({
+    required String key,
+    required String title,
+    required String raw,
+    required TextStyle? titleStyle,
+    required TextStyle? rawStyle,
+    required TextScaler scaler,
+  }) {
+    final fullKey = '$title\n$raw';
+    final cached = _axisLabels[key];
+    if (cached != null &&
+        cached.text == fullKey &&
+        cached.titleStyle == titleStyle &&
+        cached.rawStyle == rawStyle &&
+        cached.scaler == scaler) {
+      return cached.painter;
+    }
+    cached?.painter.dispose();
+    final tp = TextPainter(
+      text: TextSpan(
+        children: [
+          TextSpan(text: '$title\n', style: titleStyle),
+          TextSpan(text: raw, style: rawStyle),
+        ],
+      ),
+      textAlign: TextAlign.center,
+      textDirection: TextDirection.ltr,
+      textScaler: scaler,
+    )..layout();
+    _axisLabels[key] = (
+      text: fullKey,
+      titleStyle: titleStyle,
+      rawStyle: rawStyle,
+      scaler: scaler,
+      painter: tp,
+    );
+    return tp;
+  }
+
+  TextPainter overLabel({
+    required String key,
+    required String text,
+    required TextStyle? style,
+    required TextScaler scaler,
+  }) {
+    final cached = _overLabels[key];
+    if (cached != null &&
+        cached.text == text &&
+        cached.style == style &&
+        cached.scaler == scaler) {
+      return cached.painter;
+    }
+    cached?.painter.dispose();
+    final tp = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+      textScaler: scaler,
+    )..layout();
+    _overLabels[key] = (
+      text: text,
+      style: style,
+      scaler: scaler,
+      painter: tp,
+    );
+    return tp;
+  }
+
+  void dispose() {
+    for (final entry in _axisLabels.values) {
+      entry.painter.dispose();
+    }
+    _axisLabels.clear();
+    for (final entry in _overLabels.values) {
+      entry.painter.dispose();
+    }
+    _overLabels.clear();
+  }
+}
+
+/// 雷达图静态背景画笔：4 层同心网格环 + 轴线 + 同价均衡参考虚线多边形（生长动画期零重绘）
+class _RadarGridPainter extends CustomPainter {
+  _RadarGridPainter({
     required this.axes,
-    required this.progress,
     required this.scheme,
-    required this.colors,
-    required this.textTheme,
   });
 
   final List<RadarAxis> axes;
-  final double progress;
   final ColorScheme scheme;
-  final AppColors colors;
-  final TextTheme textTheme;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -748,98 +848,6 @@ class _RadarPainter extends CustomPainter {
           ..color = scheme.onSurfaceVariant.withValues(alpha: 0.55),
       );
     }
-
-    // 数据多边形（视觉绘制半径限制在 1.28 倍内避免极端超分压住标签；缺失轴按 0 占位）
-    double visualScore(RadarAxis a) =>
-        a.available ? a.score.clamp(0.0, 1.28).toDouble() : 0.0;
-
-    final dataPath = Path();
-    for (var i = 0; i < n; i++) {
-      final r = radius * visualScore(axes[i]) * progress;
-      final p = pointAt(i, r);
-      i == 0 ? dataPath.moveTo(p.dx, p.dy) : dataPath.lineTo(p.dx, p.dy);
-    }
-    dataPath.close();
-
-    // 中心透亮、边缘饱和的径向玻璃渐变填充 + 外圈柔光晕
-    final fillShader = ui.Gradient.radial(
-      center,
-      math.max(radius * 1.15, 1),
-      [
-        scheme.primary.withValues(alpha: 0.08),
-        scheme.primary.withValues(alpha: 0.28),
-      ],
-    );
-    canvas.drawPath(dataPath, Paint()..shader = fillShader);
-    canvas.drawPath(
-      dataPath,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 6
-        ..strokeJoin = StrokeJoin.round
-        ..color = scheme.primary.withValues(alpha: 0.16),
-    );
-    canvas.drawPath(
-      dataPath,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.2
-        ..strokeJoin = StrokeJoin.round
-        ..color = scheme.primary,
-    );
-
-    // 超出同价均衡参考的轴段加亮光束，突出配置重点
-    for (var i = 0; i < n; i++) {
-      final axis = axes[i];
-      if (!axis.beatsRef || axis.refScore == null) continue;
-      final rRef = radius * axis.refScore!.clamp(0.0, 1.28);
-      final rVal = radius * visualScore(axis) * progress;
-      if (rVal <= rRef) continue;
-      final accent = axis.over ? colors.bonus : colors.danger;
-      canvas.drawLine(
-        pointAt(i, rRef),
-        pointAt(i, rVal),
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 3.2
-          ..strokeCap = StrokeCap.round
-          ..color = accent.withValues(alpha: 0.78),
-      );
-    }
-
-    final dotPaint = Paint()..color = scheme.primary;
-    final dotCore = Paint()..color = scheme.surface;
-    final missingStroke = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5
-      ..color = scheme.onSurfaceVariant;
-    for (var i = 0; i < n; i++) {
-      final axis = axes[i];
-      final r = radius * visualScore(axis) * progress;
-      final p = pointAt(i, r);
-      if (!axis.available) {
-        canvas.drawCircle(p, 4, dotCore);
-        canvas.drawCircle(p, 4, missingStroke);
-      } else if (axis.over) {
-        canvas.drawCircle(p, 11, Paint()..color = colors.bonus.withValues(alpha: 0.28));
-        canvas.drawCircle(p, 5.2, Paint()..color = colors.bonus);
-        canvas.drawCircle(p, 2, Paint()..color = Colors.white);
-        if (progress > 0.6) _drawOverLabel(canvas, p, center, axis.score);
-      } else if (axis.beatsRef) {
-        canvas.drawCircle(p, 9.5, Paint()..color = colors.danger.withValues(alpha: 0.28));
-        canvas.drawCircle(p, 5, Paint()..color = colors.danger);
-        canvas.drawCircle(p, 1.9, Paint()..color = Colors.white);
-      } else {
-        canvas.drawCircle(p, 4.5, dotPaint);
-        canvas.drawCircle(p, 1.8, dotCore);
-      }
-    }
-
-    // 轴标签（在最大环外侧）：轴名 + 原始值
-    for (var i = 0; i < n; i++) {
-      final p = pointAt(i, radius + 20);
-      _drawLabel(canvas, axes[i], p);
-    }
   }
 
   void _drawDashedPolygon(Canvas canvas, List<Offset> pts, Paint paint) {
@@ -861,17 +869,173 @@ class _RadarPainter extends CustomPainter {
     }
   }
 
-  void _drawOverLabel(Canvas canvas, Offset p, Offset center, double score) {
-    final tp = TextPainter(
-      text: TextSpan(
-        text: '${(score * 100).round()}%',
-        style: textTheme.labelMedium?.copyWith(
-          fontWeight: FontWeight.w700,
-          color: colors.bonus,
-        ),
+  @override
+  bool shouldRepaint(covariant _RadarGridPainter old) =>
+      old.axes != axes || old.scheme != scheme;
+}
+
+/// 雷达图动态数据画笔：数据多边形（随 animation 从中心长出）+ 超参考光束 + 顶点 + 缓存标签
+class _RadarDataPainter extends CustomPainter {
+  _RadarDataPainter({
+    required this.axes,
+    required this.animation,
+    required this.scheme,
+    required this.colors,
+    required this.textTheme,
+    required this.textScaler,
+    required this.labelCache,
+  }) : super(repaint: animation) {
+    _haloStroke
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 6
+      ..strokeJoin = StrokeJoin.round
+      ..color = scheme.primary.withValues(alpha: 0.16);
+    _dataStroke
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.2
+      ..strokeJoin = StrokeJoin.round
+      ..color = scheme.primary;
+    _beamPaint
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3.2
+      ..strokeCap = StrokeCap.round;
+    _dotPaint.color = scheme.primary;
+    _dotCore.color = scheme.surface;
+    _missingStroke
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5
+      ..color = scheme.onSurfaceVariant;
+    _bonusGlow.color = colors.bonus.withValues(alpha: 0.28);
+    _bonusDot.color = colors.bonus;
+    _dangerGlow.color = colors.danger.withValues(alpha: 0.28);
+    _dangerDot.color = colors.danger;
+    _whiteDot.color = Colors.white;
+  }
+
+  final List<RadarAxis> axes;
+  final Animation<double> animation;
+  final ColorScheme scheme;
+  final AppColors colors;
+  final TextTheme textTheme;
+  final TextScaler textScaler;
+  final _RadarLabelCache labelCache;
+
+  final Paint _fillPaint = Paint();
+  final Paint _haloStroke = Paint();
+  final Paint _dataStroke = Paint();
+  final Paint _beamPaint = Paint();
+  final Paint _dotPaint = Paint();
+  final Paint _dotCore = Paint();
+  final Paint _missingStroke = Paint();
+  final Paint _bonusGlow = Paint();
+  final Paint _bonusDot = Paint();
+  final Paint _dangerGlow = Paint();
+  final Paint _dangerDot = Paint();
+  final Paint _whiteDot = Paint();
+
+  Size? _lastFillSize;
+  ui.Shader? _cachedFillShader;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final n = axes.length;
+    if (n == 0) return;
+    final progress = animation.value;
+    final center = Offset(size.width / 2, size.height / 2);
+    final radius = math.min(size.width, size.height) / 2 - 44;
+    final step = 2 * math.pi / n;
+
+    Offset pointAt(int i, double r) {
+      final angle = -math.pi / 2 + i * step;
+      return center + Offset(math.cos(angle) * r, math.sin(angle) * r);
+    }
+
+    // 数据多边形（视觉绘制半径限制在 1.28 倍内避免极端超分压住标签；缺失轴按 0 占位）
+    double visualScore(RadarAxis a) =>
+        a.available ? a.score.clamp(0.0, 1.28).toDouble() : 0.0;
+
+    final dataPath = Path();
+    for (var i = 0; i < n; i++) {
+      final r = radius * visualScore(axes[i]) * progress;
+      final p = pointAt(i, r);
+      i == 0 ? dataPath.moveTo(p.dx, p.dy) : dataPath.lineTo(p.dx, p.dy);
+    }
+    dataPath.close();
+
+    // 中心透亮、边缘饱和的径向玻璃渐变填充 + 外圈柔光晕（尺寸未变时复用 Shader）
+    if (_cachedFillShader == null || _lastFillSize != size) {
+      _lastFillSize = size;
+      _cachedFillShader = ui.Gradient.radial(
+        center,
+        math.max(radius * 1.15, 1),
+        [
+          scheme.primary.withValues(alpha: 0.08),
+          scheme.primary.withValues(alpha: 0.28),
+        ],
+      );
+      _fillPaint.shader = _cachedFillShader;
+    }
+    canvas.drawPath(dataPath, _fillPaint);
+    canvas.drawPath(dataPath, _haloStroke);
+    canvas.drawPath(dataPath, _dataStroke);
+
+    // 超出同价均衡参考的轴段加亮光束，突出配置重点
+    for (var i = 0; i < n; i++) {
+      final axis = axes[i];
+      if (!axis.beatsRef || axis.refScore == null) continue;
+      final rRef = radius * axis.refScore!.clamp(0.0, 1.28);
+      final rVal = radius * visualScore(axis) * progress;
+      if (rVal <= rRef) continue;
+      final accent = axis.over ? colors.bonus : colors.danger;
+      _beamPaint.color = accent.withValues(alpha: 0.78);
+      canvas.drawLine(pointAt(i, rRef), pointAt(i, rVal), _beamPaint);
+    }
+
+    for (var i = 0; i < n; i++) {
+      final axis = axes[i];
+      final r = radius * visualScore(axis) * progress;
+      final p = pointAt(i, r);
+      if (!axis.available) {
+        canvas.drawCircle(p, 4, _dotCore);
+        canvas.drawCircle(p, 4, _missingStroke);
+      } else if (axis.over) {
+        canvas.drawCircle(p, 11, _bonusGlow);
+        canvas.drawCircle(p, 5.2, _bonusDot);
+        canvas.drawCircle(p, 2, _whiteDot);
+        if (progress > 0.6) _drawOverLabel(canvas, i, p, center, axis.score);
+      } else if (axis.beatsRef) {
+        canvas.drawCircle(p, 9.5, _dangerGlow);
+        canvas.drawCircle(p, 5, _dangerDot);
+        canvas.drawCircle(p, 1.9, _whiteDot);
+      } else {
+        canvas.drawCircle(p, 4.5, _dotPaint);
+        canvas.drawCircle(p, 1.8, _dotCore);
+      }
+    }
+
+    // 轴标签（在最大环外侧）：轴名 + 原始值（复用 TextPainter，仅文本变化时重新 layout）
+    for (var i = 0; i < n; i++) {
+      final p = pointAt(i, radius + 20);
+      _drawLabel(canvas, i, axes[i], p, progress);
+    }
+  }
+
+  void _drawOverLabel(
+    Canvas canvas,
+    int index,
+    Offset p,
+    Offset center,
+    double score,
+  ) {
+    final tp = labelCache.overLabel(
+      key: 'over_$index',
+      text: '${(score * 100).round()}%',
+      style: textTheme.labelMedium?.copyWith(
+        fontWeight: FontWeight.w700,
+        color: colors.bonus,
       ),
-      textDirection: TextDirection.ltr,
-    )..layout();
+      scaler: textScaler,
+    );
     // 往圆心方向偏移 18px，避免贴到顶点或溢出画布
     final dir = center - p;
     final d = dir.distance;
@@ -879,42 +1043,42 @@ class _RadarPainter extends CustomPainter {
     tp.paint(canvas, pos - Offset(tp.width / 2, tp.height / 2));
   }
 
-  void _drawLabel(Canvas canvas, RadarAxis axis, Offset p) {
+  void _drawLabel(
+    Canvas canvas,
+    int index,
+    RadarAxis axis,
+    Offset p,
+    double progress,
+  ) {
     final titleColor = axis.over
         ? colors.bonus
         : (axis.beatsRef ? colors.danger : scheme.onSurface);
-    final label = TextPainter(
-      text: TextSpan(
-        children: [
-          TextSpan(
-            text: '${axis.label}\n',
-            style: textTheme.labelMedium?.copyWith(
-              fontWeight: axis.over || axis.beatsRef
-                  ? FontWeight.w700
-                  : FontWeight.w600,
-              color: titleColor,
-            ),
-          ),
-          TextSpan(
-            text: axis.animatedRaw(progress),
-            style: textTheme.labelSmall?.copyWith(
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-        ],
+    final tp = labelCache.axisLabel(
+      key: 'axis_${index}_${axis.label}',
+      title: axis.label,
+      raw: axis.animatedRaw(progress),
+      titleStyle: textTheme.labelMedium?.copyWith(
+        fontWeight: axis.over || axis.beatsRef
+            ? FontWeight.w700
+            : FontWeight.w600,
+        color: titleColor,
       ),
-      textAlign: TextAlign.center,
-      textDirection: TextDirection.ltr,
-    )..layout();
-    label.paint(
-      canvas,
-      Offset(p.dx - label.width / 2, p.dy - label.height / 2),
+      rawStyle: textTheme.labelSmall?.copyWith(
+        color: scheme.onSurfaceVariant,
+      ),
+      scaler: textScaler,
     );
+    tp.paint(canvas, Offset(p.dx - tp.width / 2, p.dy - tp.height / 2));
   }
 
   @override
-  bool shouldRepaint(covariant _RadarPainter old) =>
-      old.progress != progress || old.axes != axes;
+  bool shouldRepaint(covariant _RadarDataPainter old) =>
+      old.axes != axes ||
+      old.animation != animation ||
+      old.scheme != scheme ||
+      old.colors != colors ||
+      old.textTheme != textTheme ||
+      old.textScaler != textScaler;
 }
 
 class _DashKeyPainter extends CustomPainter {

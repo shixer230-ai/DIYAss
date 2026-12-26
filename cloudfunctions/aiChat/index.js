@@ -5,10 +5,11 @@ const cloudbase = require('@cloudbase/node-sdk');
 const crypto = require('crypto');
 const https = require('https');
 const { URL } = require('url');
+const market = require('./market_engine');
 
 const app = cloudbase.init({ env: cloudbase.SYMBOL_CURRENT_ENV });
 
-const AGENT_VERSION = 6;
+const AGENT_VERSION = 7;
 
 // ===== 原有模式系统提示词（保持 100% 向后兼容）=====
 const SYSTEM_PROMPT = `你是一名资深 DIY 装机专家。请根据用户提供的整机配置做分析，务必遵守：
@@ -74,6 +75,7 @@ p为需求增量。b预算元，db预算增减，tol允许超额。
 u用途aaa/es/vid/gen/ai/off；goal=boot表示基础亮机。
 set设置cpu/gpu/ram/vram/ssd/res/hz/cpuModel/gpuModel/ramExact/ssdExact。
 add/del修改must/pref/ban/lock/own/sw。
+tracks按槽位指定成色轨(new/tray/used/salvage)，如显卡可二手{"tracks":{"gpu":["new","used"]}}，CPU走散片{"tracks":{"cpu":["tray"]}}。
 洋垃圾、捡垃圾可记pref=salvage，不默认强制E5。
 低预算没说用途可先按基础亮机，明确硬要求不得擅自放宽。
 聊天用r简短自然回复（不用句号和中点，控制在90字内）。涉及当前配置的事实只依据输入，不得编造型号、价格、性能或兼容性。
@@ -120,15 +122,30 @@ const MAX_SYNC_CHAT_BYTES = 64 * 1024;
 
 const QUOTES_CONFIG = {
   maxIds: 12,
-  maxConcurrent: 3,
-  requestTimeoutMs: 2500,
-  totalTimeoutMs: 5500,
+  maxConcurrent: 6,
+  requestTimeoutMs: 3200,
+  totalTimeoutMs: 16500,
+  searchWindowMs: 6500,
   negativeCacheMinutes: 30,
   gpuTtlHours: 6,
   ramTtlHours: 6,
   cpuTtlHours: 12,
   otherTtlHours: 24,
 };
+
+const CROWD_FEEDBACK_DAILY_LIMIT = 10;
+const CROWD_MIN_DISTINCT_UIDS = 5;
+const CROWD_MIN_CHANNELS = 2;
+const CROWD_MIN_EXTERNAL_OBS = 2;
+const ALLOWED_CROWD_CHANNELS = new Set([
+  'jd',
+  'tb',
+  'pdd',
+  'xianyu',
+  'zhuanzhuan',
+  'offline',
+  'other',
+]);
 
 // 支持思考模式开关的官方模型白名单（避免向不识别 thinking 字段的模型传参）
 const THINKING_SWITCH_MODELS = new Set([
@@ -505,24 +522,60 @@ function quoteCacheDocId(id, category, model, region = 'CN', condition = 'new') 
 async function checkQuotesRateLimit(uid) {
   try {
     const db = app.database();
+    const _ = db.command;
     const date = getBeijingDate();
     const docId = `qt_${uid}_${date}`;
     const limit = (await isDonator(uid)) ? DONATOR_QUOTES_DAILY_LIMIT : QUOTES_DAILY_LIMIT;
-    const res = await db.collection('ai_usage').doc(docId).get();
-    const row = res && res.data && res.data[0];
+    let row = null;
+    try {
+      const res = await db.collection('ai_usage').doc(docId).get();
+      row = res && res.data && res.data[0];
+    } catch (e) {
+      if (isCollectionMissingError(e)) throw e;
+    }
     const count = Number((row && row.count) || 0);
     if (count >= limit) {
       return { limited: true };
     }
-    await db.collection('ai_usage').doc(docId).set({
-      uid,
-      date,
-      kind: 'quotes',
-      count: count + 1,
-    });
+    if (row) {
+      await db.collection('ai_usage').doc(docId).update({
+        count: _.inc(1),
+        updatedAt: Date.now(),
+      });
+    } else {
+      await db.collection('ai_usage').doc(docId).set({
+        uid,
+        date,
+        kind: 'quotes',
+        count: 1,
+        updatedAt: Date.now(),
+      });
+    }
     return { limited: false };
   } catch (e) {
-    return { limited: false };
+    // 限流表异常时 fail-closed，仅回退只读缓存不触发付费外部搜索
+    return { limited: true };
+  }
+}
+
+// 付费联网搜索前做只读 Token 余额预检，避免额度已尽的用户继续刷外部搜索 API
+async function hasRemainingAgentTokens(uid) {
+  try {
+    const donor = await isDonator(uid);
+    const limit = getAgentDailyTokenLimit(donor);
+    const db = app.database();
+    const docId = `agtok_${uid}_${getBeijingDate()}`;
+    let row = null;
+    try {
+      const res = await db.collection('ai_usage').doc(docId).get();
+      row = res && res.data && res.data[0];
+    } catch (e) {
+      if (isCollectionMissingError(e)) throw e;
+    }
+    const used = Math.max(0, Number((row && row.tokens) || 0));
+    return used < limit;
+  } catch (e) {
+    return false;
   }
 }
 
@@ -556,14 +609,22 @@ function buildAgentQuotaError(donor) {
 // AI 装机每日 Token 额度校验与原子预扣（服务端查 donators，不信任客户端传参）
 async function checkAndReserveAgentTokens(
   uid,
-  { kind = 'agent_parse', dbOverride = null, isDonatorOverride = null, dateOverride = '' } = {}
+  {
+    kind = 'agent_parse',
+    reserveOverride = 0,
+    dbOverride = null,
+    isDonatorOverride = null,
+    dateOverride = '',
+  } = {}
 ) {
   const donor = isDonatorOverride ? await isDonatorOverride(uid) : await isDonator(uid);
   const limit = getAgentDailyTokenLimit(donor);
   const reserve =
-    kind === 'agent_explain'
-      ? AGENT_RESERVE_EXPLAIN_TOKENS
-      : AGENT_RESERVE_PARSE_TOKENS;
+    reserveOverride > 0
+      ? Math.min(4500, Math.round(reserveOverride))
+      : kind === 'agent_explain'
+        ? AGENT_RESERVE_EXPLAIN_TOKENS
+        : AGENT_RESERVE_PARSE_TOKENS;
   const date = dateOverride || getBeijingDate();
   const docId = `agtok_${uid}_${date}`;
 
@@ -666,14 +727,27 @@ async function checkAndConsumeQuota(uid) {
     } catch (e) {
       if (isCollectionMissingError(e)) throw e;
     }
+    const _ = db.command;
     const count = (row && row.count) || 0;
     if (count >= limit) {
       return { error: `今日 AI 分析次数已用完（每天 ${limit} 次）` };
     }
-    await db.collection('ai_usage').doc(dailyDocId).set({ count: count + 1, uid, date });
+    if (row) {
+      await db.collection('ai_usage').doc(dailyDocId).update({
+        count: _.inc(1),
+        updatedAt: Date.now(),
+      });
+    } else {
+      await db.collection('ai_usage').doc(dailyDocId).set({
+        count: 1,
+        uid,
+        date,
+        updatedAt: Date.now(),
+      });
+    }
     return { ok: true };
   } catch (e) {
-    return { ok: true };
+    return { error: 'AI 分析额度校验暂不可用，请稍后重试' };
   }
 }
 
@@ -837,6 +911,17 @@ function stripHtml(raw) {
 }
 
 async function fetchWebSnippets(query, timeoutMs) {
+  const dsKey = process.env.DEEPSEEK_API_KEY;
+  if (dsKey && process.env.DISABLE_DEEPSEEK_SEARCH !== '1') {
+    const dsRows = await market.fetchWebSnippetsV2(
+      { query, daysBack: 14 },
+      { apiKey: dsKey, timeoutMs, requestText }
+    );
+    if (dsRows.length > 0) {
+      return dsRows.map((x) => ({ text: x.text, host: x.host }));
+    }
+  }
+
   const bochaKey = process.env.BOCHA_API_KEY;
   if (bochaKey) {
     try {
@@ -1011,7 +1096,7 @@ async function resolveRamMarketIndex(db, communityPerGb, allowRefresh, nowMs, de
           highPerGbFen,
           confPct: 86,
           samples: comm.length,
-          source: 'community',
+          source: 'web',
           updatedAt: nowMs,
         };
         await writeQuoteCache(db, docId, rec);
@@ -1084,18 +1169,100 @@ async function resolveRamMarketIndex(db, communityPerGb, allowRefresh, nowMs, de
   return out;
 }
 
-// 批量核价 mode:'quotes'（0 LLM Token，遵循 7 层过滤 + 多源一致性 + 全局缓存 + 内存代际行情指数）
+// 读取全局分组行情指数（由 refreshMarket 定时任务维护，0 Token）
+async function readMarketIndexes(db, nowMs) {
+  const out = {};
+  try {
+    const res = await db.collection('market_indexes').limit(40).get();
+    const rows = (res && Array.isArray(res.data) ? res.data : []);
+    for (const r of rows) {
+      if (!r || !r.group || !(Number(r.level) > 0)) continue;
+      if (r.expiresAt && nowMs > Number(r.expiresAt)) continue;
+      out[String(r.group)] = {
+        level: Number(r.level),
+        anchors: Number(r.anchors || 0),
+        mad: Number(r.mad || 0),
+        asOf: Number(r.asOf || r.updatedAt || nowMs),
+        expiresAt: Number(r.expiresAt || nowMs + 36 * 3600 * 1000),
+      };
+    }
+  } catch (e) {}
+  return out;
+}
+
+// 读取隔离众包池中符合门槛（>=5 独立 UID、>=2 渠道）的实付记录，仅作为 <=20% 辅助样本
+async function loadEligibleCrowdObservations(db, sku, track, nowMs) {
+  const policy = market.TRACK_POLICY[track] || market.TRACK_POLICY.new;
+  const cutoff = nowMs - policy.hardCutoffDays * 86400 * 1000;
+  try {
+    const res = await db
+      .collection('crowd_inbox')
+      .where({ sku, track })
+      .orderBy('at', 'desc')
+      .limit(50)
+      .get();
+    const rows = (res && Array.isArray(res.data) ? res.data : []).filter(
+      (r) => r && !r.revokedAt && Number(r.at || 0) >= cutoff && Number(r.priceFen || 0) > 0
+    );
+    const uidSet = new Set();
+    const chSet = new Set();
+    const obs = [];
+    for (const r of rows) {
+      if (!r.uidHmac || uidSet.has(r.uidHmac)) continue;
+      uidSet.add(r.uidHmac);
+      chSet.add(String(r.channel || 'other'));
+      obs.push({
+        sku,
+        track,
+        kind: 'paid_claim',
+        audience: 'base',
+        risk: '0',
+        loFen: Number(r.priceFen),
+        hiFen: Number(r.priceFen),
+        source: r.sourceKind === 'ocr' ? 'ocr' : 'manual',
+        origin: `crowd_${r.uidHmac}`,
+        domain: String(r.channel || 'other'),
+        provider: 'crowd',
+        at: Number(r.at),
+        publishedAt: Number(r.at),
+        fetchedAt: nowMs,
+        clock: 'E',
+        quality: r.sourceKind === 'ocr' ? 3 : 2,
+      });
+    }
+    if (uidSet.size < CROWD_MIN_DISTINCT_UIDS || chSet.size < CROWD_MIN_CHANNELS) {
+      return [];
+    }
+    return obs;
+  } catch (e) {
+    return [];
+  }
+}
+
+// 批量核价 mode:'quotes'（支持 v2 四轨语义抽价 + 全局缓存 + Huber 聚合 + 24h 异动切档 + 分组指数）
 async function handleQuotes(uid, data) {
   const rawItems = Array.isArray(data.items) ? data.items.slice(0, QUOTES_CONFIG.maxIds) : [];
   const wantRamIndex =
     data.includeRamIndex === true ||
     rawItems.some((it) => String((it && it.category) || '').trim() === '内存');
-  if (rawItems.length === 0 && !wantRamIndex) {
-    return { agentVersion: AGENT_VERSION, v: Date.now(), q: [], unknown: [], stale: [], ramIndex: {} };
+  const wantMarketIndexes = data.includeMarketIndexes === true || Number(data.v || 0) >= 2;
+  if (rawItems.length === 0 && !wantRamIndex && !wantMarketIndexes) {
+    return {
+      agentVersion: AGENT_VERSION,
+      v: Date.now(),
+      q: [],
+      q2: [],
+      unknown: [],
+      stale: [],
+      ramIndex: {},
+      marketIndexes: {},
+    };
   }
 
   const region = 'CN';
-  const condition = 'new';
+  const defaultTrack = market.VALID_TRACKS.has(String(data.condition || ''))
+    ? String(data.condition)
+    : 'new';
   let allowRefresh = data.refresh !== false;
   if (allowRefresh) {
     const rl = await checkQuotesRateLimit(uid);
@@ -1103,252 +1270,478 @@ async function handleQuotes(uid, data) {
   }
   const nowMs = Date.now();
   const deadline = nowMs + QUOTES_CONFIG.totalTimeoutMs;
+  const searchDeadline = nowMs + QUOTES_CONFIG.searchWindowMs;
+  const apiKey = process.env.DEEPSEEK_API_KEY || '';
 
   const db = app.database();
   const quotesOut = [];
+  const quotesV2Out = [];
   const unknownOut = [];
   const staleOut = [];
   const needFetch = [];
 
-  // 1) 先读全局共享缓存 market_quotes（拒绝非法/保留前缀 id 防止投毒）
+  function pushV1IfAbsent(id, rec) {
+    if (!quotesOut.some((r) => r[0] === id)) {
+      quotesOut.push([
+        id,
+        rec.lowFen,
+        rec.midFen,
+        rec.highFen,
+        rec.confPct,
+        rec.source || 'web',
+        rec.samples || 1,
+      ]);
+    }
+  }
+
+  function pushV2(id, rec) {
+    quotesV2Out.push({
+      id,
+      track: rec.track || 'new',
+      kind: rec.kind || 'ask',
+      audience: rec.audience || 'base',
+      lowFen: rec.lowFen,
+      midFen: rec.midFen,
+      highFen: rec.highFen,
+      confPct: rec.confPct,
+      confidence: rec.confidence || (rec.confPct >= 80 ? 'B' : 'C'),
+      source: rec.source || 'web',
+      samples: rec.samples || 1,
+      independent: rec.independent || rec.samples || 1,
+      nEff: rec.nEff || rec.samples || 1,
+      method: rec.method || 'direct',
+      asOf: Number(rec.asOf || rec.updatedAt || nowMs),
+      refreshAfter: Number(rec.refreshAfter || nowMs + 12 * 3600 * 1000),
+      expiresAt: Number(rec.expiresAt || nowMs + 7 * 86400 * 1000),
+      flags: Array.isArray(rec.flags) ? rec.flags : [],
+    });
+  }
+
+  // 1) 先读全局共享缓存 market_quotes（按四轨分键，同时兼容 v1 全新旧键）
+  const negTtlMs = QUOTES_CONFIG.negativeCacheMinutes * 60 * 1000;
   for (const item of rawItems) {
     const id = sanitizeId(item && item.id);
     const category = String((item && item.category) || '').trim();
     const brand = String((item && item.brand) || '').trim().slice(0, 32);
     const model = String((item && item.model) || '').trim().slice(0, 64);
     const refFen = Number((item && item.refFen) || 0);
-    if (!id || !isCatalogItemId(id) || !model || !CATEGORY_BOUNDS[category]) continue;
-    const canWriteCache = refFen > 0 && isWithinPriceBand(refFen, category, 0, 1);
+    if (!id || !isCatalogItemId(id) || !model || !market.CATEGORY_BOUNDS_V2[category]) continue;
 
-    const docId = quoteCacheDocId(id, category, model, region, condition);
-    let cached = null;
-    try {
-      const r = await db.collection('market_quotes').doc(docId).get();
-      cached = r && r.data && r.data[0];
-    } catch (e) {}
+    const rawTracks = Array.isArray(item && item.tracks)
+      ? item.tracks.map((t) => String(t || '').trim().toLowerCase()).filter((t) => market.VALID_TRACKS.has(t))
+      : [];
+    const tracks = rawTracks.length > 0 ? [...new Set(rawTracks)] : [defaultTrack];
+    const missingTracks = [];
+    const cachedByTrack = {};
 
-    const ttlMs = ttlHoursFor(category) * 3600 * 1000;
-    const negTtlMs = QUOTES_CONFIG.negativeCacheMinutes * 60 * 1000;
-    if (cached && cached.updatedAt) {
-      const age = nowMs - Number(cached.updatedAt);
-      if (cached.unknown === true && age < negTtlMs) {
-        unknownOut.push(id);
-        continue;
+    for (const track of tracks) {
+      const docIdV2 = market.quoteCacheDocIdV2(id, category, model, region, track);
+      let cached = null;
+      try {
+        const r = await db.collection('market_quotes').doc(docIdV2).get();
+        cached = r && r.data && r.data[0];
+      } catch (e) {}
+
+      // new 轨兼容读取旧 v1 文档，但不把缺少日期的旧缓存当成高鲜度
+      if (!cached && track === 'new') {
+        try {
+          const legacyId = quoteCacheDocId(id, category, model, region, 'new');
+          const rLegacy = await db.collection('market_quotes').doc(legacyId).get();
+          cached = rLegacy && rLegacy.data && rLegacy.data[0];
+        } catch (e) {}
       }
-      if (cached.midFen > 0 && age < ttlMs) {
-        quotesOut.push([
-          id,
-          cached.lowFen,
-          cached.midFen,
-          cached.highFen,
-          cached.confPct,
-          cached.source || 'web',
-          cached.samples || 1,
-        ]);
-        continue;
+
+      if (
+        cached &&
+        cached.midFen > 0 &&
+        !market.isWithinCapacitySanity(cached.midFen, category, model, brand, track)
+      ) {
+        cached = null;
       }
+      if (cached) cachedByTrack[track] = cached;
+      const policy = market.TRACK_POLICY[track] || market.TRACK_POLICY.new;
+      const softMs = Math.min(ttlHoursFor(category), policy.softRefreshHours) * 3600 * 1000;
+      const hardMs = policy.hardCutoffDays * 86400 * 1000;
+
+      if (cached && cached.updatedAt) {
+        const age = nowMs - Number(cached.updatedAt);
+        const eventAge = nowMs - Number(cached.asOf || cached.updatedAt);
+        if (
+          cached.unknown === true &&
+          Number(cached.engineRev || 0) >= market.ENGINE_REV &&
+          age < negTtlMs
+        ) {
+          continue;
+        }
+        if (cached.midFen > 0 && age < softMs && eventAge < hardMs) {
+          const rec = { ...cached, track };
+          pushV2(id, rec);
+          pushV1IfAbsent(id, rec);
+          continue;
+        }
+      }
+      missingTracks.push(track);
     }
-    needFetch.push({ id, docId, category, brand, model, refFen, canWriteCache, cached });
+
+    if (missingTracks.length > 0) {
+      needFetch.push({
+        id,
+        category,
+        brand,
+        model,
+        refFen,
+        tracks: missingTracks,
+        cachedByTrack,
+      });
+    }
   }
 
-  // 2) 读取 cloud_plans 近期社区真实单件价（排除 isRefPrice=true 的系统参考价，防止自循环回流）
-  const communityMap = new Map();
-  const communityRamSpecMap = new Map();
-  const communityRamPerGb = new Map();
-  if (needFetch.length > 0 || wantRamIndex) {
-    try {
-      const cRes = await db
-        .collection('cloud_plans')
-        .orderBy('createdAt', 'desc')
-        .limit(100)
-        .get();
-      const rows = (cRes && cRes.data) || [];
-      for (const row of rows) {
-        const plan = row && row.plan;
-        if (!plan || typeof plan !== 'object') continue;
-        const parts = [];
-        if (plan.components && typeof plan.components === 'object') {
-          for (const k of Object.keys(plan.components)) {
-            if (plan.components[k]) parts.push(plan.components[k]);
-          }
-        }
-        if (Array.isArray(plan.storages)) parts.push(...plan.storages);
-        for (const c of parts) {
-          if (!c || c.isRefPrice === true) continue;
-          const p = Number(c.price || 0);
-          const m = normalizeModelText(c.model);
-          const cat = String(c.category || '').trim();
-          if (!m || !Number.isFinite(p) || p <= 0) continue;
-          const fen = Math.round(p * 100);
-          const key = `${cat}|${m}`;
-          if (!communityMap.has(key)) communityMap.set(key, []);
-          communityMap.get(key).push(fen);
+  // 2) 并行读全局分组指数 + 按需并行搜索缺失轨道摘要
+  const marketIndexesPromise = wantMarketIndexes ? readMarketIndexes(db, nowMs) : Promise.resolve({});
+  const searchedTargets = [];
+  let tagUsage = null;
+  let agentQuota = null;
 
-          if (cat === '内存') {
-            const rs = parseRamSpec(c.model, c.brand);
-            if (rs.ddr && rs.totalGb && rs.totalGb >= 8) {
-              const specKey = `${rs.ddr}|${rs.totalGb}`;
-              if (!communityRamSpecMap.has(specKey)) communityRamSpecMap.set(specKey, []);
-              communityRamSpecMap.get(specKey).push(fen);
-              const perGb = Math.round(fen / rs.totalGb);
-              if (!communityRamPerGb.has(rs.ddr)) communityRamPerGb.set(rs.ddr, []);
-              communityRamPerGb.get(rs.ddr).push(perGb);
+  if (needFetch.length > 0 && allowRefresh && Date.now() < searchDeadline) {
+    if (!(await hasRemainingAgentTokens(uid))) {
+      allowRefresh = false;
+    }
+  }
+
+  if (needFetch.length > 0 && allowRefresh && Date.now() < searchDeadline) {
+    for (let i = 0; i < needFetch.length; i += QUOTES_CONFIG.maxConcurrent) {
+      if (Date.now() >= searchDeadline) break;
+      const batch = needFetch.slice(i, i + QUOTES_CONFIG.maxConcurrent);
+      const batchResults = await Promise.allSettled(
+        batch.map(async (target) => {
+          const queries = market.buildTrackQueries(target, target.tracks, nowMs).slice(0, 2);
+          const allSnippets = [];
+          const seenUrl = new Set();
+          for (const qSpec of queries) {
+            if (Date.now() >= searchDeadline) break;
+            const remMs = Math.max(800, Math.min(QUOTES_CONFIG.requestTimeoutMs, searchDeadline - Date.now()));
+            const rows = await market.fetchWebSnippetsV2(qSpec, {
+              apiKey,
+              timeoutMs: remMs,
+              nowMs,
+              requestText,
+            });
+            for (const row of rows) {
+              const key = row.url || `${row.host}|${row.text.slice(0, 40)}`;
+              if (!seenUrl.has(key)) {
+                seenUrl.add(key);
+                allSnippets.push(row);
+              }
             }
           }
-        }
+          return { ...target, snippets: allSnippets };
+        })
+      );
+      for (const r of batchResults) {
+        if (r.status === 'fulfilled' && r.value) searchedTargets.push(r.value);
       }
-    } catch (e) {}
+    }
   }
 
-  // 3) 分批并发（maxConcurrent = 3）核价 + 严格 7 层过滤
-  async function resolveOne(target) {
-    const rawComm = communityMap.get(`${target.category}|${normalizeModelText(target.model)}`) || [];
-    let commPrices = rawComm.filter((fen) =>
-      isWithinPriceBand(fen, target.category, target.refFen, rawComm.length)
-    );
+  // 3) 本地候选金额扫描 + 单次 DeepSeek 批量 ID 语义标注（严格计入每日 Token 账本，余额不足优雅退回缓存）
+  const obsByMarket = new Map();
+  const ramBatchPerGb = new Map();
+  const resolvedKeys = new Set();
 
-    if (commPrices.length < 2 && target.category === '内存') {
-      const rs = parseRamSpec(target.model, target.brand);
-      if (rs.ddr && rs.totalGb) {
-        const rawSpecComm = communityRamSpecMap.get(`${rs.ddr}|${rs.totalGb}`) || [];
-        commPrices = rawSpecComm.filter((fen) =>
-          isWithinPriceBand(fen, target.category, target.refFen, rawSpecComm.length)
-        );
-      }
-    }
+  if (searchedTargets.length > 0 && apiKey && Date.now() < deadline - 1200) {
+    const scanned = market.scanBatchPriceCandidates(searchedTargets, nowMs, {
+      maxTargets: QUOTES_CONFIG.maxIds,
+      maxIds: 24,
+    });
 
-    if (commPrices.length >= 2) {
-      commPrices.sort((a, b) => a - b);
-      const lowFen = quantile(commPrices, 0.25);
-      const midFen = quantile(commPrices, 0.5);
-      const highFen = quantile(commPrices, 0.75);
-      const confPct = commPrices.length >= 3 ? 88 : 80;
-      if (target.canWriteCache) {
-        await writeQuoteCache(db, target.docId, {
-          lowFen,
-          midFen,
-          highFen,
-          confPct,
-          source: 'community',
-          samples: commPrices.length,
-          updatedAt: nowMs,
-        });
-      }
-      quotesOut.push([target.id, lowFen, midFen, highFen, confPct, 'community', commPrices.length]);
-      return;
-    }
+    if (scanned.idCount > 0) {
+      const reserveBudget = Math.min(3600, 900 + 240 * scanned.targetCount);
+      const quota = await checkAndReserveAgentTokens(uid, {
+        kind: 'agent_quotes',
+        reserveOverride: reserveBudget,
+      });
 
-    if (!allowRefresh || Date.now() >= deadline) {
-      if (target.cached && target.cached.midFen > 0) {
-        staleOut.push(target.id);
-        quotesOut.push([
-          target.id,
-          target.cached.lowFen,
-          target.cached.midFen,
-          target.cached.highFen,
-          Math.min(55, Number(target.cached.confPct || 55)),
-          target.cached.source || 'web',
-          target.cached.samples || 1,
-        ]);
-      } else {
-        unknownOut.push(target.id);
-      }
-      return;
-    }
-
-    // 由服务端生成规范查询词，不接受外部 URL
-    const query = buildSearchQuery(target);
-    const remainingMs = Math.max(800, Math.min(QUOTES_CONFIG.requestTimeoutMs, deadline - Date.now()));
-    const snippets = await fetchWebSnippets(query, remainingMs);
-
-    const maxDist = target.category === '内存' ? 72 : 48;
-    const byHost = new Map();
-    for (const sn of snippets) {
-      const mm = modelStrictlyMatches(sn.text, target.model, target.category, target.brand);
-      if (!mm.ok) continue;
-      const pe = extractPriceFromSnippet(sn.text, target.category);
-      if (!pe) continue;
-      if (Math.abs(pe.index - mm.index) > maxDist) continue;
-      if (!byHost.has(sn.host)) {
-        byHost.set(sn.host, pe.priceFen);
-      }
-    }
-
-    const webPrices = [...byHost.values()].filter((fen) =>
-      isWithinPriceBand(fen, target.category, target.refFen, byHost.size)
-    );
-    webPrices.sort((a, b) => a - b);
-
-    if (webPrices.length >= 2) {
-      const midFen = quantile(webPrices, 0.5);
-      const spread = (webPrices[webPrices.length - 1] - webPrices[0]) / Math.max(1, midFen);
-      const maxSpread2 = target.category === '内存' ? 0.28 : 0.15;
-      const maxSpread3 = target.category === '内存' ? 0.35 : 0.20;
-      const consistent =
-        (webPrices.length === 2 && spread <= maxSpread2) ||
-        (webPrices.length >= 3 && spread <= maxSpread3);
-      if (consistent) {
-        const lowFen = quantile(webPrices, 0.25);
-        const highFen = quantile(webPrices, 0.75);
-        const confPct = webPrices.length >= 3 ? 85 : 75;
-        if (target.canWriteCache) {
-          await writeQuoteCache(db, target.docId, {
-            lowFen,
-            midFen,
-            highFen,
-            confPct,
-            source: 'web',
-            samples: webPrices.length,
-            updatedAt: nowMs,
+      if (quota.ok) {
+        try {
+          const tagTimeout = Math.max(3500, Math.min(9500, deadline - Date.now() - 400));
+          const tagged = await market.runDeepSeekPriceTagger(apiKey, scanned.payload, scanned.idCount, {
+            requestText,
+            timeoutMs: tagTimeout,
           });
+          tagUsage = tagged.usage;
+          const usedTokens = resolveUsedTokens(
+            tagged.usage,
+            market.PRICE_TAGGER_SYSTEM_PROMPT.length + JSON.stringify(scanned.payload).length,
+            JSON.stringify(tagged.tags || []).length
+          );
+          agentQuota = await reconcileAgentTokens(quota, usedTokens);
+
+          const validated = market.validateTaggedCandidates(tagged.tags, scanned.candidateMap, nowMs);
+          for (const obs of validated.accepted) {
+            const mKey = `${obs.sku}|${obs.track}`;
+            if (!obsByMarket.has(mKey)) obsByMarket.set(mKey, []);
+            obsByMarket.get(mKey).push(obs);
+
+            if (obs.category === '内存' && obs.track === 'new') {
+              const rs = market.parseRamSpec(obs.model);
+              if (rs.ddr && !rs.isEcc && rs.totalGb && rs.totalGb >= 8) {
+                const perGb = Math.round(((obs.loFen + obs.hiFen) / 2) / rs.totalGb);
+                if (!ramBatchPerGb.has(rs.ddr)) ramBatchPerGb.set(rs.ddr, []);
+                ramBatchPerGb.get(rs.ddr).push(perGb);
+              }
+            }
+          }
+        } catch (e) {
+          await reconcileAgentTokens(quota, 0);
         }
-        quotesOut.push([target.id, lowFen, midFen, highFen, confPct, 'web', webPrices.length]);
-        return;
+      }
+    }
+  }
+
+  // 4) Huber + MAD + IQR 聚合、众包防投毒合入、写回共享缓存 market_quotes
+  const writeJobs = [];
+  for (const target of needFetch) {
+    // 若查 CPU 散片/盒装或洋垃圾拆机时同批扫出合法兄弟轨（如 CPU 盒装页附带散片、拆机页附带正常二手），一并沉淀到各自轨道缓存（严守分轨不串价）
+    const extraCacheTracks = [];
+    if (target.category === 'CPU') {
+      if (target.tracks.includes('new') && !target.tracks.includes('tray')) extraCacheTracks.push('tray');
+      if (target.tracks.includes('tray') && !target.tracks.includes('new')) extraCacheTracks.push('new');
+    }
+    if (target.tracks.includes('salvage') && !target.tracks.includes('used')) {
+      extraCacheTracks.push('used');
+    }
+    for (const extraTrack of extraCacheTracks) {
+      const eObs = obsByMarket.get(`${target.id}|${extraTrack}`) || [];
+      if (eObs.length === 0) continue;
+      const eDocId = market.quoteCacheDocIdV2(target.id, target.category, target.model, region, extraTrack);
+      let ePrev = null;
+      try {
+        const er = await db.collection('market_quotes').doc(eDocId).get();
+        ePrev = (er && er.data && er.data[0]) || null;
+      } catch (e) {}
+      const eValidPrev =
+        ePrev &&
+        ePrev.midFen > 0 &&
+        market.isWithinCapacitySanity(ePrev.midFen, target.category, target.model, target.brand, extraTrack) &&
+        !(Number(ePrev.engineRev || 0) < market.ENGINE_REV && ePrev.confidence === 'C')
+          ? ePrev
+          : null;
+      const eAgg = market.aggregateObservations(eObs, {
+        track: extraTrack,
+        audience: 'base',
+        nowMs,
+        prevQuote: eValidPrev,
+      });
+      if (eAgg && eAgg.midFen > 0 && !eAgg.flags.includes('shock_pending')) {
+        const keepExistingStrong =
+          eValidPrev &&
+          (eValidPrev.confidence === 'A' || eValidPrev.confidence === 'B') &&
+          eAgg.confidence === 'C' &&
+          Number(eValidPrev.refreshAfter || 0) > nowMs;
+        if (!keepExistingStrong) {
+          writeJobs.push(
+            writeQuoteCache(db, eDocId, {
+              sku: target.id,
+              category: target.category,
+              model: target.model,
+              ...eAgg,
+            })
+          );
+        }
+        // 拆机轨允许客户端按 allowedTracks=[salvage, used] 读取二手价；CPU 散片轨仅在请求含 tray 或 salvage 时回传
+        if (extraTrack === 'used' && target.tracks.includes('salvage')) {
+          pushV2(target.id, keepExistingStrong ? { ...eValidPrev, track: extraTrack } : eAgg);
+        }
       }
     }
 
-    // 单条网页摘要仅作低可信暂存（≤55），不覆盖已有强缓存
-    if (webPrices.length === 1 && !(target.cached && Number(target.cached.confPct || 0) >= 70)) {
-      const fen = webPrices[0];
-      quotesOut.push([
-        target.id,
-        Math.round(fen * 0.94),
-        fen,
-        Math.round(fen * 1.08),
-        55,
-        'web',
-        1,
-      ]);
-      return;
-    }
+    for (const track of target.tracks) {
+      const mKey = `${target.id}|${track}`;
+      const webObs = obsByMarket.get(mKey) || [];
+      const prevCached = target.cachedByTrack[track] || null;
+      const docIdV2 = market.quoteCacheDocIdV2(target.id, target.category, target.model, region, track);
 
-    if (target.canWriteCache) {
-      await writeQuoteCache(db, target.docId, { unknown: true, updatedAt: nowMs });
+      // 众包仅在已有外部独立观测 >=2 且自身满足 5 人 + 2 渠道门槛时参与，且总权重 <= 20%
+      let combinedObs = webObs;
+      if (webObs.length >= CROWD_MIN_EXTERNAL_OBS) {
+        const crowdObs = await loadEligibleCrowdObservations(db, target.id, track, nowMs);
+        if (crowdObs.length > 0) combinedObs = [...webObs, ...crowdObs];
+      }
+
+      const validPrev =
+        prevCached &&
+        prevCached.midFen > 0 &&
+        market.isWithinCapacitySanity(prevCached.midFen, target.category, target.model, target.brand, track) &&
+        !(Number(prevCached.engineRev || 0) < market.ENGINE_REV && prevCached.confidence === 'C')
+          ? prevCached
+          : null;
+      const agg = market.aggregateObservations(combinedObs, {
+        track,
+        audience: 'base',
+        nowMs,
+        prevQuote: validPrev,
+      });
+
+      if (agg && agg.midFen > 0) {
+        resolvedKeys.add(mKey);
+        pushV2(target.id, agg);
+        pushV1IfAbsent(target.id, agg);
+
+        // 非待复核异动时写入全站共享缓存（A/B 常规缓存，C 级短期缓存以便后续刷新升级）
+        if (!agg.flags.includes('shock_pending')) {
+          writeJobs.push(
+            writeQuoteCache(db, docIdV2, {
+              sku: target.id,
+              category: target.category,
+              model: target.model,
+              ...agg,
+            })
+          );
+        }
+        continue;
+      }
+
+      // 核价未得新有效证据时优雅保留未完全过期的旧缓存并标 stale，绝不写 0 覆盖好价
+      if (prevCached && prevCached.midFen > 0) {
+        staleOut.push(target.id);
+        const rec = {
+          ...prevCached,
+          track,
+          confPct: Math.min(55, Number(prevCached.confPct || 55)),
+          confidence: 'C',
+          flags: [...(Array.isArray(prevCached.flags) ? prevCached.flags : []), 'stale'],
+        };
+        pushV2(target.id, rec);
+        pushV1IfAbsent(target.id, rec);
+      } else {
+        if (allowRefresh) {
+          writeJobs.push(
+            writeQuoteCache(db, docIdV2, {
+              unknown: true,
+              engineRev: market.ENGINE_REV,
+              track,
+              updatedAt: nowMs,
+            })
+          );
+        }
+        if (!unknownOut.includes(target.id)) unknownOut.push(target.id);
+      }
     }
-    unknownOut.push(target.id);
+  }
+  if (writeJobs.length > 0) {
+    await Promise.allSettled(writeJobs);
   }
 
-  for (let i = 0; i < needFetch.length; i += QUOTES_CONFIG.maxConcurrent) {
-    if (Date.now() >= deadline) {
-      for (let j = i; j < needFetch.length; j++) unknownOut.push(needFetch[j].id);
-      break;
-    }
-    const batch = needFetch.slice(i, i + QUOTES_CONFIG.maxConcurrent);
-    await Promise.allSettled(batch.map(resolveOne));
-  }
-
+  // 5) 解析内存代际行情指数与分组大盘指数
   const ramIndex = wantRamIndex
-    ? await resolveRamMarketIndex(db, communityRamPerGb, allowRefresh, nowMs, deadline)
+    ? await resolveRamMarketIndex(db, ramBatchPerGb, allowRefresh, nowMs, deadline)
     : {};
+  const marketIndexes = await marketIndexesPromise;
 
   return {
     agentVersion: AGENT_VERSION,
     v: nowMs,
     q: quotesOut,
+    q2: quotesV2Out,
     unknown: unknownOut,
     stale: staleOut,
     ramIndex,
+    marketIndexes,
+    ...(tagUsage ? { usage: tagUsage } : {}),
+    ...(agentQuota ? { agentQuota } : {}),
   };
+}
+
+// 众包实付价提交 mode:'price_feedback'（独立隔离表 crowd_inbox + UID HMAC 去标识 + 频控防刷单）
+async function handlePriceFeedback(uid, inner) {
+  const sku = sanitizeId(inner && (inner.sku || inner.id));
+  const category = String((inner && inner.category) || '').trim();
+  const model = String((inner && inner.model) || '').trim().slice(0, 64);
+  const trackRaw = String((inner && inner.track) || 'new').trim().toLowerCase();
+  const track = market.VALID_TRACKS.has(trackRaw) ? trackRaw : 'new';
+  const priceYuan = Number(inner && inner.priceYuan);
+  const channelRaw = String((inner && inner.channel) || 'other').trim().toLowerCase();
+  const channel = ALLOWED_CROWD_CHANNELS.has(channelRaw) ? channelRaw : 'other';
+  // 未接入服务端订单凭证验真前统一按 manual 计权，防止客户端自报 ocr 获取更高权重
+  const sourceKind = 'manual';
+
+  if (!sku || !isCatalogItemId(sku) || !model || !market.CATEGORY_BOUNDS_V2[category]) {
+    return { error: '配件标识或规格无效', agentVersion: AGENT_VERSION };
+  }
+  if (track === 'tray' && category !== 'CPU') {
+    return { error: '仅 CPU 支持散片轨道', agentVersion: AGENT_VERSION };
+  }
+  const [minY, maxY] = market.CATEGORY_BOUNDS_V2[category];
+  const priceFen = Math.round(priceYuan * 100);
+  if (
+    !Number.isFinite(priceYuan) ||
+    priceYuan < minY ||
+    priceYuan > maxY ||
+    !market.isWithinCapacitySanity(priceFen, category, model, '', track)
+  ) {
+    return { error: `价格超出 ${category} 合理区间，仅保留为本机参考`, agentVersion: AGENT_VERSION };
+  }
+
+  const nowMs = Date.now();
+  const rawOrderAt = Number((inner && inner.orderDateMs) || nowMs);
+  const maxAgeMs = (market.TRACK_POLICY[track] || market.TRACK_POLICY.new).hardCutoffDays * 86400 * 1000;
+  if (!Number.isFinite(rawOrderAt) || rawOrderAt > nowMs + 12 * 3600 * 1000 || nowMs - rawOrderAt > maxAgeMs) {
+    return { error: '价格日期已过期或无效，仅保留为本机参考', agentVersion: AGENT_VERSION };
+  }
+
+  const db = app.database();
+  const date = getBeijingDate();
+  const limitDocId = `pfb_${uid}_${date}`;
+  try {
+    let row = null;
+    try {
+      const r = await db.collection('ai_usage').doc(limitDocId).get();
+      row = r && r.data && r.data[0];
+    } catch (e) {
+      if (isCollectionMissingError(e)) throw e;
+    }
+    const skusToday = Array.isArray(row && row.skus) ? row.skus : [];
+    const skuTrackKey = `${sku}_${track}`;
+    if (!skusToday.includes(skuTrackKey) && skusToday.length >= CROWD_FEEDBACK_DAILY_LIMIT) {
+      return { error: `今日最多提交 ${CROWD_FEEDBACK_DAILY_LIMIT} 款硬件行情反馈`, agentVersion: AGENT_VERSION };
+    }
+    const nextSkus = skusToday.includes(skuTrackKey) ? skusToday : [...skusToday, skuTrackKey];
+    await db.collection('ai_usage').doc(limitDocId).set({
+      uid,
+      date,
+      kind: 'price_feedback',
+      skus: nextSkus,
+      count: nextSkus.length,
+      updatedAt: nowMs,
+    });
+  } catch (e) {
+    // 频控校验异常时 fail-closed，避免被无限写入 crowd_inbox
+    return { error: '行情反馈服务暂不可用，本机价格已生效', agentVersion: AGENT_VERSION };
+  }
+
+  const hUid = market.uidHmac(uid);
+  const fbDocId = `fb_${hUid}_${sku}_${track}_${date.replace(/-/g, '')}`;
+  try {
+    await db.collection('crowd_inbox').doc(fbDocId).set({
+      uidHmac: hUid,
+      sku,
+      category,
+      model,
+      track,
+      channel,
+      sourceKind,
+      priceFen,
+      at: Math.round(rawOrderAt),
+      receivedAt: nowMs,
+      revokedAt: null,
+    });
+    return { ok: true, id: fbDocId, track, priceFen, agentVersion: AGENT_VERSION };
+  } catch (e) {
+    if (isCollectionMissingError(e)) {
+      return { ok: true, localOnly: true, agentVersion: AGENT_VERSION };
+    }
+    return { error: '行情反馈提交失败，本机价格已生效', agentVersion: AGENT_VERSION };
+  }
 }
 
 async function writeQuoteCache(db, docId, record) {
@@ -1589,12 +1982,21 @@ exports.main = async (event, context) => {
   const inner = root.data && typeof root.data === 'object' ? root.data : root;
   const sessionId = sanitizeId(root.sessionId || root.rid || inner.sessionId || '');
 
-  // 模式 1：0-Token 批量核价与行情缓存
+  // 模式 1：多轨批量核价与全局行情缓存（支持四轨、DeepSeek 批量语义标注与分组指数）
   if (mode === 'quotes') {
     try {
       return await handleQuotes(uid, inner);
     } catch (e) {
       return { error: e && e.message ? e.message : String(e) };
+    }
+  }
+
+  // 模式 1A：用户实付价众包反馈（写隔离表 crowd_inbox，不消耗 AI 每日 Token）
+  if (mode === 'price_feedback') {
+    try {
+      return await handlePriceFeedback(uid, inner);
+    } catch (e) {
+      return { error: e && e.message ? e.message : String(e), agentVersion: AGENT_VERSION };
     }
   }
 
@@ -1782,4 +2184,5 @@ exports._test = {
   isDisabledFlag,
   resolveDonatorStatus,
   isDonator,
+  market,
 };

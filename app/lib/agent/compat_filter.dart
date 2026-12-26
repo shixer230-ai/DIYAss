@@ -165,7 +165,14 @@ CompatCheckResult checkCandidateCompatibility({
     fails.add('服务器拆机 ECC 内存仅支持 X99 / LGA2011-3 平台');
   }
 
-  // 2b) 垃圾佬 / 二手淘金配件严格隔离（普通全新装机绝不混入二手/洋垃圾件）
+  // 2b) 垃圾佬 / 二手淘金配件按槽位严格隔离（允许单槽位二手如「显卡可收二手」，普通全新槽位绝不混入二手件）
+  final salvageViolations = (cpu.isSalvage && !req.allowsSalvageForSlot('cpu')) ||
+      ((gpu?.isSalvage ?? false) && !req.allowsSalvageForSlot('gpu')) ||
+      (motherboard.isSalvage && !req.allowsSalvageForSlot('motherboard')) ||
+      (ram.isSalvage && !req.allowsSalvageForSlot('ram')) ||
+      (storage.isSalvage && !req.allowsSalvageForSlot('storage')) ||
+      (psu.isSalvage && !req.allowsSalvageForSlot('psu')) ||
+      (pcCase.isSalvage && !req.allowsSalvageForSlot('case'));
   final anySalvage = cpu.isSalvage ||
       (gpu?.isSalvage ?? false) ||
       motherboard.isSalvage ||
@@ -173,10 +180,9 @@ CompatCheckResult checkCandidateCompatibility({
       storage.isSalvage ||
       psu.isSalvage ||
       pcCase.isSalvage;
-  if (anySalvage && !req.allowSalvage) {
+  if (salvageViolations) {
     fails.add(req.ban.contains('used') ? '用户已禁止二手或淘金配件' : '常规全新预算下不混用二手淘金配件');
-  }
-  if (anySalvage && req.allowSalvage) {
+  } else if (anySalvage) {
     warnings.add('含二手/洋垃圾/拆机件，无官方质保，到手建议烤机测供电与稳定');
   }
 

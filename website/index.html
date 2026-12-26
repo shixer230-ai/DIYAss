@@ -322,7 +322,7 @@
       mask-image: linear-gradient(135deg, black, transparent 70%);
     }
     .desktop-shot { position: relative; z-index: 1; overflow: hidden; border: 7px solid var(--navy-800); border-radius: 18px; background: var(--navy-900); box-shadow: var(--shadow-lg); }
-    .desktop-shot img { width: 100%; aspect-ratio: 696 / 800; object-fit: cover; }
+    .desktop-shot img { width: 100%; aspect-ratio: 1000 / 1275; object-fit: cover; }
     .shot-caption {
       position: absolute; right: 12px; bottom: 20px; z-index: 2;
       display: flex; align-items: center; gap: 8px; padding: 11px 14px;
@@ -344,8 +344,8 @@
       position: relative; width: min(45%, 244px); padding: 7px; overflow: hidden;
       border: 1px solid var(--slate-300); border-radius: 30px; background: var(--navy-900); box-shadow: var(--shadow-lg);
     }
-    .phone::before { content: ""; position: absolute; top: 12px; left: 50%; z-index: 2; width: 54px; height: 5px; border-radius: 5px; background: oklch(1 0 0 / 25%); transform: translateX(-50%); }
-    .phone img { width: 100%; border-radius: 23px; aspect-ratio: 383 / 800; object-fit: cover; }
+    .phone::before { content: ""; position: absolute; top: 12px; left: 50%; z-index: 2; width: 54px; height: 5px; border-radius: 5px; background: oklch(0.25 0.055 255 / 18%); transform: translateX(-50%); }
+    .phone img { width: 100%; border-radius: 23px; aspect-ratio: 766 / 1600; object-fit: cover; }
     .phone:nth-child(2) { transform: translateY(34px); }
     .radar-mini {
       position: absolute; right: -12px; bottom: 2px; z-index: 2; width: 176px; height: 176px;
@@ -376,8 +376,8 @@
     .rank-item:nth-child(3) .rank-bar { opacity: 0.72; }
     .rank-item:nth-child(4) .rank-bar { opacity: 0.58; }
     .rank-item:nth-child(5) .rank-bar { opacity: 0.44; }
-    .rank-shot { position: absolute; right: 0; bottom: 0; z-index: 2; width: 210px; overflow: hidden; border: 6px solid var(--white); border-radius: 18px; box-shadow: var(--shadow-lg); transform: rotate(3deg); }
-    .rank-shot img { width: 100%; aspect-ratio: 800 / 755; object-fit: cover; }
+    .rank-shot { position: absolute; right: 0; bottom: 0; z-index: 2; width: 210px; overflow: hidden; border: 6px solid var(--white); border-radius: 18px; box-shadow: 0 0 0 1px oklch(0.25 0.055 255 / 8%), var(--shadow-lg); transform: rotate(3deg); }
+    .rank-shot img { width: 100%; aspect-ratio: 1000 / 983; object-fit: cover; }
 
     /* Glass UI and custom benchmark showcases */
     .experience-section { display: flex; align-items: center; min-height: 82dvh; }
@@ -880,7 +880,7 @@
           </ul>
         </div>
         <div class="screenshot-stage reveal">
-          <div class="desktop-shot"><img src="rank.jpg" width="696" height="800" loading="lazy" alt="DIYAss 整机硬件清单与兼容性提醒界面"></div>
+          <div class="desktop-shot"><img src="rank.jpg" width="1000" height="1275" loading="lazy" alt="DIYAss 整机硬件清单与兼容性提醒界面"></div>
           <div class="shot-caption"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m12 3 10 18H2L12 3Z"/><path d="M12 9v4M12 17h.01"/></svg>问题定位清晰，修改更直接</div>
         </div>
       </div>
@@ -901,8 +901,8 @@
         </div>
         <div class="radar-stage reveal">
           <div class="phone-pair">
-            <div class="phone"><img src="radar-performance.jpg" width="383" height="800" loading="lazy" alt="DIYAss 场景六维雷达图界面"></div>
-            <div class="phone"><img src="radar-scene.jpg" width="383" height="800" loading="lazy" alt="DIYAss 性能六维雷达图界面"></div>
+            <div class="phone"><img src="radar-performance.jpg" width="766" height="1600" loading="lazy" alt="DIYAss 性能六维雷达图界面"></div>
+            <div class="phone"><img src="radar-scene.jpg" width="766" height="1600" loading="lazy" alt="DIYAss 场景六维雷达图界面"></div>
           </div>
           <div class="radar-mini" aria-hidden="true">
             <svg viewBox="0 0 200 200">
@@ -940,7 +940,7 @@
               <div class="rank-item"><div class="rank-item-top"><span>7600 + RTX 4060 Ti</span><b>58</b></div><div class="rank-track"><div class="rank-bar" style="--w:58%"></div></div></div>
             </div>
           </div>
-          <div class="rank-shot"><img src="compat-check.jpg" width="800" height="755" loading="lazy" alt="DIYAss 分析项目与方案性价比数据界面"></div>
+          <div class="rank-shot"><img src="compat-check.jpg" width="1000" height="983" loading="lazy" alt="DIYAss 分析项目与方案性价比数据界面"></div>
         </div>
         <div class="ranking-copy showcase-copy reveal">
           <div class="eyebrow">Value Ranking</div>
