@@ -3,6 +3,7 @@ import 'dart:math';
 import '../models/build_plan.dart';
 import '../models/custom_item.dart';
 import '../models/hardware_spec.dart';
+import 'custom_comparison.dart';
 import 'hardware_matcher.dart';
 import 'hardware_resolver.dart';
 
@@ -206,18 +207,15 @@ class _WeightedEntry {
 
 /// 按「自定义项目」算性价比（分数÷总价×1000）并降序；没填分数或总价为 0 的跳过
 List<PlanValue> rankCustomPlans(List<BuildPlan> plans, CustomItem item) {
-  final results = <PlanValue>[];
-  for (final plan in plans) {
-    final s = item.scoreOf(plan.id);
-    if (s == null || plan.total <= 0) continue;
-    results.add(PlanValue(
-      planName: plan.name.isEmpty ? '未命名方案' : plan.name,
-      partModel: item.scoreLabel,
-      bench: s,
-      price: plan.total,
-      index: s / plan.total * 1000,
-    ));
-  }
-  results.sort((a, b) => b.index.compareTo(a.index));
-  return results;
+  return [
+    for (final row in CustomComparison(plans, item).rows)
+      if (row.index case final index?)
+        PlanValue(
+          planName: row.name,
+          partModel: item.scoreLabel,
+          bench: row.score!,
+          price: row.price,
+          index: index,
+        ),
+  ];
 }

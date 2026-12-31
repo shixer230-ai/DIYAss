@@ -1,7 +1,10 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 
 import '../cloud/auth_service.dart';
 import '../cloud/cloud_sync.dart';
+import '../data/gpu_frame_generation.dart';
 import '../data/hardware_catalog.dart';
 import '../data/hardware_library.dart';
 import '../models/cloud_plan.dart';
@@ -25,6 +28,7 @@ class CatalogPage extends StatefulWidget {
 
 class _CatalogPageState extends State<CatalogPage>
     with SingleTickerProviderStateMixin, AutomaticKeepAliveClientMixin {
+  final _outer = ScrollController();
   final _searchController = TextEditingController();
   LibrarySnapshot? _snapshot;
   List<HardwareSpec> _userSpecs = const [];
@@ -86,6 +90,7 @@ class _CatalogPageState extends State<CatalogPage>
 
   @override
   void dispose() {
+    _outer.dispose();
     _tabController.dispose();
     _searchController.dispose();
     _cloudSearchController.dispose();
@@ -894,105 +899,144 @@ class _CatalogPageState extends State<CatalogPage>
       _cachedSearchResults =
           kHardwareCatalog.where((s) => hardwareMatches(s, _query)).toList();
     }
+    final byFrame = frameFilter(_query);
+    if (byFrame != null) {
+      _cachedSearchResults = <HardwareSpec>{
+        ..._cachedSearchResults,
+        ...kHardwareCatalog.where(byFrame),
+        if (snap != null) ...snap.cloudSpecs.where(byFrame),
+        if (snap != null) ...snap.userSpecs.where(byFrame),
+      }.toList();
+    }
     return _cachedSearchResults;
   }
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final headerClearance = _searching ? 68.0 : 114.0;
+    final text = Theme.of(context).textTheme.bodyLarge;
+    final fontSize = text?.fontSize ?? 16;
+    final scaled = MediaQuery.textScalerOf(context).scale(fontSize);
+    final extra =
+        (scaled - fontSize).clamp(0.0, double.infinity) * (text?.height ?? 1.5);
+    final headerClearance = (_searching ? 68.0 : 114.0) + extra;
     return Scaffold(
-      // 搜索框位于顶部，键盘弹出时不触发布局整页重排
+      // 列表只卷走标题栏，状态栏始终留在搜索框上方
       resizeToAvoidBottomInset: false,
       body: Stack(
         fit: StackFit.expand,
         children: [
-          NestedScrollView(
-            headerSliverBuilder: (context, innerBoxIsScrolled) => [
-              SliverAppBar(
-                pinned: false,
-                floating: false,
+          SafeArea(
+            bottom: false,
+            child: NestedScrollView(
+              controller: _outer,
+              headerSliverBuilder: (_, _) => const [
+                SliverToBoxAdapter(child: SizedBox(height: kToolbarHeight)),
+              ],
+              body: _searching
+                  ? _buildSearchResults(headerClearance)
+                  : TabBarView(
+                      controller: _tabController,
+                      children: [
+                        _buildCloudPlansTab(headerClearance),
+                        _buildMineTab(headerClearance),
+                        for (final c in _categories)
+                          _buildCategoryTab(c, headerClearance),
+                      ],
+                    ),
+            ),
+          ),
+          Positioned(top: 0, left: 0, right: 0, child: _header(context)),
+        ],
+      ),
+    );
+  }
+
+  Widget _header(BuildContext context) {
+    final controls = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ListenableBuilder(
+          listenable: _outer,
+          // 标题处起手的拖动仍交给下面的滚动视图
+          child: IgnorePointer(
+            ignoring: ModalRoute.canPopOf(context) != true,
+            child: SizedBox(
+              height: kToolbarHeight,
+              child: AppBar(
+                primary: false,
                 backgroundColor: Colors.transparent,
                 surfaceTintColor: Colors.transparent,
                 title: const Text('硬件库'),
               ),
-            ],
-            body: Stack(
-              fit: StackFit.expand,
-              children: [
-                if (_searching)
-                  _buildSearchResults(headerClearance)
-                else
-                  TabBarView(
-                    controller: _tabController,
-                    children: [
-                      _buildCloudPlansTab(headerClearance),
-                      _buildMineTab(headerClearance),
-                      for (final c in _categories)
-                        _buildCategoryTab(c, headerClearance),
-                    ],
-                  ),
-                Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  child: GlassTopChrome(
-                    useSafeArea: false,
-                    featherHeight: 14,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _searchBar(),
-                        if (!_searching)
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-                            child: TabBar(
-                              controller: _tabController,
-                              isScrollable: true,
-                              tabAlignment: TabAlignment.start,
-                              // 选中分类用圆角胶囊高亮，避免默认的直角矩形指示器
-                              indicatorSize: TabBarIndicatorSize.tab,
-                              indicatorPadding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 8,
-                              ),
-                              indicator: BoxDecoration(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .primary
-                                    .withValues(alpha: 0.16),
-                                borderRadius: BorderRadius.circular(kPillRadius),
-                              ),
-                              labelColor: Theme.of(context).colorScheme.primary,
-                              unselectedLabelColor: Theme.of(context)
-                                  .colorScheme
-                                  .onSurfaceVariant,
-                              dividerColor: Colors.transparent,
-                              tabs: [
-                                const Tab(text: '云方案'),
-                                const Tab(text: '我的添加'),
-                                for (final c in _categories) Tab(text: c),
-                              ],
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
+            ),
+          ),
+          builder: (_, title) {
+            final offset = _outer.hasClients ? _outer.offset : 0.0;
+            return ClipRect(
+              child: Align(
+                alignment: Alignment.bottomCenter,
+                heightFactor: (1 - offset / kToolbarHeight).clamp(0.0, 1.0),
+                child: title,
+              ),
+            );
+          },
+        ),
+        _searchBar(),
+        if (!_searching)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+            child: TabBar(
+              controller: _tabController,
+              isScrollable: true,
+              tabAlignment: TabAlignment.start,
+              // 选中分类用圆角胶囊高亮，避免默认的直角矩形指示器
+              indicatorSize: TabBarIndicatorSize.tab,
+              indicatorPadding: const EdgeInsets.symmetric(
+                horizontal: 4,
+                vertical: 8,
+              ),
+              indicator: BoxDecoration(
+                color: Theme.of(context)
+                    .colorScheme
+                    .primary
+                    .withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(kPillRadius),
+              ),
+              labelColor: Theme.of(context).colorScheme.primary,
+              unselectedLabelColor: Theme.of(context)
+                  .colorScheme
+                  .onSurfaceVariant,
+              dividerColor: Colors.transparent,
+              tabs: [
+                const Tab(text: '云方案'),
+                const Tab(text: '我的添加'),
+                for (final c in _categories) Tab(text: c),
               ],
             ),
           ),
-          const Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            child: GlassTopChrome(
-              featherHeight: 10,
-              child: SizedBox.shrink(),
+      ],
+    );
+
+    // 同一条模糊带从屏幕顶边开始，只采样控件后方的列表和背景
+    if (ui.ImageFilter.isShaderFilterSupported) {
+      return GlassTopChrome(featherHeight: 14, child: controls);
+    }
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: IgnorePointer(
+            child: ClipRect(
+              child: BackdropFilter(
+                enabled: !GlassTransitionScope.isTransitioningOf(context),
+                filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: const SizedBox.expand(),
+              ),
             ),
           ),
-        ],
-      ),
+        ),
+        SafeArea(bottom: false, child: controls),
+      ],
     );
   }
 
@@ -1245,6 +1289,7 @@ class _CatalogPageState extends State<CatalogPage>
     BorderRadius? borderRadius,
   }) {
     final theme = Theme.of(context);
+    final frames = frameGenerationFor(spec)?.summary;
     return Builder(
       builder: (rowCtx) => ListTile(
         shape: borderRadius == null
@@ -1255,7 +1300,7 @@ class _CatalogPageState extends State<CatalogPage>
           text: spec.model,
           style: theme.textTheme.bodyLarge,
         ),
-        subtitle: Text(spec.brand),
+        subtitle: Text(frames == null ? spec.brand : '${spec.brand}   $frames'),
         trailing: Icon(Icons.chevron_right, color: context.mutedText),
         onTap: () => _openDetail(
           spec,

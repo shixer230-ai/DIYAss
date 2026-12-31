@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../ai/ai_analysis.dart';
+import '../analysis/custom_comparison.dart';
 import '../analysis/value_index.dart';
 import '../cloud/auth_service.dart';
 import '../cloud/cloud_sync.dart';
@@ -537,6 +538,11 @@ class _AnalysisPageState extends State<AnalysisPage>
         builder: (_) => RadarChartPage(
           plan: plan,
           library: _library,
+          records: [
+            for (final item in _customItems)
+              if (!_pendingDeletes.contains(item.id) && item.scoreOf(plan.id) != null)
+                item,
+          ],
           heroPrefix: heroKey,
         ),
       ),
@@ -550,21 +556,30 @@ class _AnalysisPageState extends State<AnalysisPage>
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Expanded(
-            child: GlassDropdown<_Choice>(
-              initialValue: _selectedChoice,
-              menuMaxHeight: 280,
-              decoration: const InputDecoration(
-                labelText: '分析项目',
-                prefixIcon: Icon(Icons.tune),
-              ),
-              items: [
-                for (final c in _choices)
-                  DropdownMenuItem(
-                    value: c,
-                    child: Text(c.label, overflow: TextOverflow.ellipsis),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final compact = _isCustom &&
+                    constraints.maxWidth <
+                        104 + MediaQuery.textScalerOf(context).scale(100);
+                return GlassDropdown<_Choice>(
+                  initialValue: _selectedChoice,
+                  menuMaxHeight: 280,
+                  decoration: InputDecoration(
+                    labelText: compact ? null : '分析项目',
+                    prefixIcon: compact && constraints.maxWidth < 96
+                        ? null
+                        : const Icon(Icons.tune),
                   ),
-              ],
-              onChanged: _onChoiceChanged,
+                  items: [
+                    for (final c in _choices)
+                      DropdownMenuItem(
+                        value: c,
+                        child: Text(c.label, overflow: TextOverflow.ellipsis),
+                      ),
+                  ],
+                  onChanged: _onChoiceChanged,
+                );
+              },
             ),
           ),
           SizedBox(
@@ -673,18 +688,8 @@ class _AnalysisPageState extends State<AnalysisPage>
       );
     }
 
-    // 性价比指数 = 分数 ÷ 整机总价 × 1000，越大越好；总价为 0 的排在最后
-    double indexOf(BuildPlan p) {
-      final s = custom.scoreOf(p.id);
-      if (s == null || p.total <= 0) return double.negativeInfinity;
-      return s / p.total * 1000;
-    }
-
-    final scored = _plans.where((p) => custom.scoreOf(p.id) != null).toList()
-      ..sort((a, b) => indexOf(b).compareTo(indexOf(a)));
-    final unscored = _plans.where((p) => custom.scoreOf(p.id) == null).toList();
-
-    final ordered = [...scored, ...unscored];
+    final comparison = CustomComparison(_plans, custom);
+    final ordered = comparison.rows;
     return ListView(
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
@@ -701,7 +706,7 @@ class _AnalysisPageState extends State<AnalysisPage>
         Padding(
           padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
           child: Text(
-            '填「${custom.scoreLabel}」后点 ✓ 保存',
+            comparison.summary,
             style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
         ),
@@ -712,11 +717,11 @@ class _AnalysisPageState extends State<AnalysisPage>
               for (var i = 0; i < ordered.length; i++) ...[
                 if (i > 0) const Divider(indent: 16, endIndent: 16),
                 _CustomScoreCard(
-                  key: ValueKey('${custom.id}-${ordered[i].id}'),
-                  plan: ordered[i],
+                  key: ValueKey((custom.id, ordered[i].plan.id)),
+                  row: ordered[i],
                   item: custom,
-                  rank: i < scored.length ? i + 1 : null,
-                  onSave: (v) => _saveScore(custom, ordered[i].id, v),
+                  target: comparison.target,
+                  onSave: (v) => _saveScore(custom, ordered[i].plan.id, v),
                 ),
               ],
             ],
@@ -958,19 +963,18 @@ class _Choice {
   int get hashCode => isCustom ? custom!.id.hashCode : builtin.hashCode;
 }
 
-/// 自定义项目下：一个方案一行，附分数输入框；有分数的按排名显示序号
 class _CustomScoreCard extends StatefulWidget {
   const _CustomScoreCard({
     super.key,
-    required this.plan,
+    required this.row,
     required this.item,
-    this.rank,
+    required this.target,
     required this.onSave,
   });
 
-  final BuildPlan plan;
+  final CustomResult row;
   final CustomItem item;
-  final int? rank;
+  final double? target;
   final ValueChanged<double?> onSave;
 
   @override
@@ -983,8 +987,21 @@ class _CustomScoreCardState extends State<_CustomScoreCard> {
   @override
   void initState() {
     super.initState();
-    final v = widget.item.scoreOf(widget.plan.id);
-    _controller = TextEditingController(text: v == null ? '' : _fmt(v));
+    final v = widget.row.score;
+    _controller = TextEditingController(
+      text: v == null ? '' : customScoreText(v),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _CustomScoreCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final old = oldWidget.row.score;
+    final current = widget.row.score;
+    if (old != current &&
+        _controller.text == (old == null ? '' : customScoreText(old))) {
+      _controller.text = current == null ? '' : customScoreText(current);
+    }
   }
 
   @override
@@ -999,22 +1016,26 @@ class _CustomScoreCardState extends State<_CustomScoreCard> {
       widget.onSave(null);
       return;
     }
-    final n = double.tryParse(t);
-    if (n == null || n <= 0) {
+    final n = parseCustomScore(t, game: widget.item.category == '游戏');
+    if (n == null) {
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('请输入大于 0 的数字')));
       return;
     }
+    _controller.text = customScoreText(n);
     widget.onSave(n);
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final score = widget.item.scoreOf(widget.plan.id);
-    final index = (score != null && widget.plan.total > 0)
-        ? score / widget.plan.total * 1000
-        : null;
+    final score = widget.row.score;
+    final index = widget.row.index;
+    final target = widget.target;
+    final label = target == null ? widget.item.scoreLabel : '均帧';
+    final status = target == null || score == null
+        ? ''
+        : score >= target ? ' 达标' : ' 未达标';
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       child: Row(
@@ -1025,7 +1046,7 @@ class _CustomScoreCardState extends State<_CustomScoreCard> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  widget.plan.name.isEmpty ? '未命名方案' : widget.plan.name,
+                  widget.row.name,
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.titleSmall?.copyWith(
                     fontWeight: FontWeight.w600,
@@ -1033,7 +1054,7 @@ class _CustomScoreCardState extends State<_CustomScoreCard> {
                 ),
                 if (score != null)
                   Text(
-                    '¥${_fmt(widget.plan.total)}  ${widget.item.scoreLabel} ${_fmt(score)}',
+                    '${widget.row.priceLabel}  $label ${customScoreText(score)}$status',
                     style: theme.textTheme.labelSmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),

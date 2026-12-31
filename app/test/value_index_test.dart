@@ -76,7 +76,10 @@ void main() {
         category: 'CPU', brand: 'I', model: 'i5', price: 1000, platform: '',
       ));
 
-    final r = rankPlans([expensive, cheap, noGpu], kValueItems[3], lib);
+    final gpuBench = kValueItems.singleWhere(
+      (item) => item.category == '显卡' && item.benchLabel == '3DMark Time Spy',
+    );
+    final r = rankPlans([expensive, cheap, noGpu], gpuBench, lib);
     expect(r.length, 2); // noGpu 被跳过
     expect(r[0].planName, '便宜'); // 10500/3000=3.5 > 28200/10000=2.82
     expect(r[1].planName, '贵');

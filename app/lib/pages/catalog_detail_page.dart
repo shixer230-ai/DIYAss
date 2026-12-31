@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../data/gpu_frame_generation.dart';
 import '../models/hardware_item.dart';
 import '../models/hardware_spec.dart';
 import '../storage/hardware_store.dart';
@@ -104,6 +105,7 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final spec = _spec;
+    final frames = frameGenerationFor(spec);
     final priceInfo = MarketPriceStore.instance.effectivePriceFor(spec);
     final hk = widget.heroKey;
 
@@ -150,13 +152,15 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
             const SizedBox(height: 16),
             Row(
               children: [
-                Text(
-                  priceInfo.sourceLabel,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
+                Expanded(
+                  child: Text(
+                    priceInfo.sourceLabel,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
-                const Spacer(),
+                const SizedBox(width: 8),
                 Text(
                   '约 ¥${priceInfo.price.toStringAsFixed(0)}',
                   style: theme.textTheme.titleSmall?.copyWith(
@@ -173,6 +177,18 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
           const SizedBox(height: 20),
           _sectionTitle(theme, '参数规格'),
           ...spec.specs.map((e) => _entryRow(theme, e)),
+          if (frames != null) ...[
+            const SizedBox(height: 20),
+            _sectionTitle(theme, '帧生成'),
+            for (final mode in frames.modes) _entryRow(theme, mode.entry),
+            const SizedBox(height: 4),
+            Text(
+              frames.explanation,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
           if (spec.benchmarks.isNotEmpty) ...[
             const SizedBox(height: 20),
             _sectionTitle(theme, '跑分'),
@@ -232,23 +248,32 @@ class _CatalogDetailPageState extends State<CatalogDetailPage> {
   }
 
   Widget _entryRow(ThemeData theme, SpecEntry e, {bool emphasize = false}) {
+    final fields = [
+      Text(e.label, style: theme.textTheme.bodyMedium),
+      Text(
+        e.value,
+        style: emphasize
+            ? TextStyle(
+                fontWeight: FontWeight.bold,
+                color: theme.colorScheme.primary,
+              )
+            : theme.textTheme.bodyMedium,
+      ),
+    ];
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text(e.label, style: theme.textTheme.bodyMedium),
-          Text(
-            e.value,
-            style: emphasize
-                ? TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: theme.colorScheme.primary,
-                  )
-                : theme.textTheme.bodyMedium,
-          ),
-        ],
-      ),
+      child: _spec.category == '显卡'
+          ? Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 4,
+              children: fields,
+            )
+          : Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: fields,
+            ),
     );
   }
 }

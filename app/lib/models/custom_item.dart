@@ -20,16 +20,19 @@ class CustomItem {
     this.description = '',
     Map<String, double>? scores,
   })  : id = id ?? newId(),
-        scores = scores ?? {};
+        scores = {...?scores};
 
   static String newId() => 'custom_${DateTime.now().microsecondsSinceEpoch}';
 
-  double? scoreOf(String planId) => scores[planId];
+  double? scoreOf(String planId) {
+    final value = scores[planId];
+    return value != null && value.isFinite && value > 0 ? value : null;
+  }
 
   void setScore(String planId, double? value) {
     if (value == null) {
       scores.remove(planId);
-    } else {
+    } else if (value.isFinite && value > 0) {
       scores[planId] = value;
     }
   }
@@ -47,7 +50,8 @@ class CustomItem {
   factory CustomItem.fromJson(Map<String, dynamic> json) {
     final scores = <String, double>{};
     asStringMap(json['scores']).forEach((k, v) {
-      scores[k] = asDouble(v);
+      final value = asNullableDouble(v);
+      if (value != null && value.isFinite) scores[k] = value;
     });
     return CustomItem(
       id: asNullableString(json['id']),

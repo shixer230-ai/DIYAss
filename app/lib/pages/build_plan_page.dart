@@ -6,21 +6,27 @@ import '../agent/plan_diff.dart';
 import '../ai/ai_analysis.dart';
 import '../ai/img_import.dart';
 import '../analysis/compat_check.dart';
+import '../assembly/assembly_catalog.dart';
 import '../cloud/auth_service.dart';
 import '../cloud/cloud_sync.dart';
 import '../analysis/value_index.dart';
 import '../data/hardware_library.dart';
 import '../models/build_plan.dart';
+import '../models/custom_item.dart';
 import '../models/hardware_item.dart';
 import '../models/hardware_spec.dart';
 import '../storage/build_plan_store.dart';
+import '../storage/custom_item_store.dart';
 import '../storage/hardware_store.dart';
 import '../theme/app_theme.dart';
 import '../utils/category_icons.dart';
 import '../utils/copy_model.dart';
 import 'ai_analysis_page.dart';
+import 'assembly_page.dart';
 import 'build_agent_page.dart';
+import 'build_duel_page.dart';
 import 'component_picker_page.dart';
+import 'preview_picker.dart';
 import 'profile_page.dart' show configText;
 import 'radar_chart_page.dart';
 
@@ -900,7 +906,18 @@ class _BuildPlanPageState extends State<BuildPlanPage>
             actions: [
               GlassMoreMenuButton(
                 tooltip: '更多',
+                width: MediaQuery.textScalerOf(context).scale(14) > 24 ? 232 : 188,
                 itemsBuilder: (_) => [
+                  GlassMenuAction(
+                    icon: Icons.view_in_ar_outlined,
+                    label: '3D 装机',
+                    onTap: () => _openAssembly(plan),
+                  ),
+                  GlassMenuAction(
+                    icon: Icons.compare_arrows_rounded,
+                    label: '配置斗蛐蛐',
+                    onTap: () => _openDuel(plan),
+                  ),
                   GlassMenuAction(
                     icon: Icons.cloud_upload_outlined,
                     label: _publishing ? '上传中…' : '上传到云方案',
@@ -1432,29 +1449,34 @@ class _BuildPlanPageState extends State<BuildPlanPage>
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '整机总价',
-                style: theme.textTheme.labelMedium?.copyWith(
-                  color: scheme.onSurfaceVariant,
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '整机总价',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 2),
-              AnimatedSwitcher(
-                duration: const Duration(milliseconds: 240),
-                transitionBuilder: (child, anim) =>
-                    FadeTransition(opacity: anim, child: child),
-                child: Text(
-                  '¥${_fmt(total)}',
-                  key: ValueKey(total),
-                  style: priceStyle,
+                const SizedBox(height: 2),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 240),
+                    transitionBuilder: (child, anim) =>
+                        FadeTransition(opacity: anim, child: child),
+                    child: Text(
+                      '¥${_fmt(total)}',
+                      key: ValueKey(total),
+                      style: priceStyle,
+                    ),
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-          const Spacer(),
           Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
@@ -1599,6 +1621,88 @@ class _BuildPlanPageState extends State<BuildPlanPage>
     );
   }
 
+  Future<void> _openDuel(BuildPlan plan) async {
+    final owner = AuthService.instance.uid;
+    final library = _library.isEmpty ? await loadHardwareLibrary() : _library;
+    if (!mounted || owner != AuthService.instance.uid || _currentId != plan.id) {
+      return;
+    }
+    final selected = _copyPlan(plan);
+    final opponents = [
+      for (final other in _plans)
+        if (other.id != plan.id && !_pendingDeletes.contains(other.id))
+          _copyPlan(other),
+    ];
+    await Navigator.push<void>(
+      context,
+      GlassPageRoute<void>(
+        builder: (_) => BuildDuelPage(
+          plan: selected,
+          opponents: opponents,
+          library: library,
+        ),
+      ),
+    );
+  }
+
+  /// 从当前编辑状态试装，换件只更新本次打开的副本
+  Future<void> _openAssembly(BuildPlan plan) async {
+    final original = _copyPlan(plan);
+    final library = _library.isEmpty ? assemblyCatalog : assemblyLibrary(_library);
+    var draft = original;
+    var owner = AuthService.instance.uid;
+    await Navigator.push<void>(
+      context,
+      GlassPageRoute<void>(
+        builder: (route) => ListenableBuilder(
+          listenable: AuthService.instance,
+          builder: (context, _) {
+            final uid = AuthService.instance.uid;
+            if (owner != uid) {
+              owner = uid;
+              draft = original;
+            }
+            return AssemblyPage(
+              key: ValueKey((uid, original.id)),
+              scope: uid ?? 'guest',
+              plan: original,
+              library: library,
+              onEdit: (part) async {
+                final before = draft;
+                final choice = await Navigator.push<PlanComponent>(
+                  context,
+                  GlassPageRoute<PlanComponent>(
+                    builder: (_) => PreviewPicker(part: part, library: library),
+                  ),
+                );
+                if (!mounted ||
+                    !context.mounted ||
+                    uid != AuthService.instance.uid ||
+                    !identical(before, draft) ||
+                    choice == null ||
+                    choice == part.component) {
+                  return null;
+                }
+                final next = _copyPlan(before);
+                final index = part.driveIndex;
+                if (index != null) {
+                  if (index < 0 || index >= next.storages.length) return null;
+                  next.storages[index] = choice;
+                } else if (part.key == 'storage') {
+                  next.storages.add(choice);
+                } else {
+                  next.set(part.key, choice);
+                }
+                draft = next;
+                return next;
+              },
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   /// 在方案详情内直接查看当前方案的六维雷达图
   Future<void> _openRadar(BuildPlan plan, {BuildContext? originContext}) async {
     if (plan.filledCount == 0) {
@@ -1606,13 +1710,27 @@ class _BuildPlanPageState extends State<BuildPlanPage>
       return;
     }
     final lib = _library.isNotEmpty ? _library : await loadHardwareLibrary();
-    if (!mounted) return;
+    final records = <CustomItem>[];
+    final owner = AuthService.instance.uid;
+    try {
+      final store = CustomItemStore();
+      final pending = await store.loadPendingDeleteIds();
+      final items = await store.loadAll();
+      records.addAll(items.where((item) =>
+          !pending.contains(item.id) && item.scoreOf(plan.id) != null));
+    } catch (_) {
+      // 历史记录不可读时，配置本身仍可分析
+    }
+    if (!mounted || owner != AuthService.instance.uid || _currentId != plan.id) {
+      return;
+    }
     await Navigator.push(
       context,
       GlassPageRoute(
         builder: (_) => RadarChartPage(
           plan: plan,
           library: lib,
+          records: records,
         ),
       ),
     );

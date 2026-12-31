@@ -29,8 +29,8 @@ class _CustomItemFormPageState extends State<CustomItemFormPage> {
       : (_category == '工程项目' ? '项目名' : '名称');
 
   String get _nameHint => _category == '游戏'
-      ? '如：黑神话：悟空 / 原神'
-      : (_category == '工程项目' ? '如：视频剪辑 / CAD建模' : '如：综合性能分');
+      ? '黑神话：悟空  竹林场景'
+      : (_category == '工程项目' ? '同一段 4K 素材每秒导出帧数' : '同版本 CPU 多核跑分');
 
   @override
   void initState() {
@@ -55,7 +55,9 @@ class _CustomItemFormPageState extends State<CustomItemFormPage> {
         id: widget.initial?.id, // 编辑时保留原 id
         category: _category,
         name: _nameController.text.trim(),
-        description: _isGame ? _descController.text.trim() : '',
+        description: _isGame
+            ? _descController.text.trim()
+            : widget.initial?.description ?? '',
         scores: widget.initial?.scores, // 编辑时保留已填的分数
       ),
     );
@@ -92,17 +94,30 @@ class _CustomItemFormPageState extends State<CustomItemFormPage> {
                 labelText: '$_nameLabel *',
                 hintText: _nameHint,
               ),
-              validator: (v) =>
-                  (v == null || v.trim().isEmpty) ? '请填写名称' : null,
+              validator: (v) {
+                final name = v?.trim() ?? '';
+                if (name.isEmpty) return '请填写名称';
+                if (name.length > 50 && name != widget.initial?.name) {
+                  return '名称最多 50 字';
+                }
+                return null;
+              },
             ),
             if (_isGame) ...[
               const SizedBox(height: 16),
               TextFormField(
                 controller: _descController,
                 decoration: const InputDecoration(
-                  labelText: '预设画质描述',
-                  hintText: '如 1080P 高画质 / 2K 高画质',
+                  labelText: '画质与目标帧率（选填）',
+                  hintText: '2K 高画质，关闭插帧，目标 120 帧',
                 ),
+                validator: (v) {
+                  final text = v?.trim() ?? '';
+                  if (text.length > 200 && text != widget.initial?.description) {
+                    return '画质描述最多 200 字';
+                  }
+                  return null;
+                },
               ),
             ],
             const SizedBox(height: 32),

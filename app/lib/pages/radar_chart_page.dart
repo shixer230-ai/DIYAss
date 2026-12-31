@@ -4,10 +4,13 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 import '../analysis/radar_axis.dart';
+import '../analysis/workload_report.dart';
 import '../models/build_plan.dart';
+import '../models/custom_item.dart';
 import '../models/hardware_spec.dart';
 import '../theme/app_theme.dart';
 import '../utils/copy_model.dart';
+import 'radar_workloads.dart';
 
 /// 六维雷达图页：展示某个方案在六个维度上的得分轮廓
 /// 六维：单核 / 多核 / 显卡 / 功耗 / 性价比 / 兼容性，越靠外越好
@@ -17,11 +20,13 @@ class RadarChartPage extends StatefulWidget {
     required this.plan,
     required this.library,
     this.heroPrefix,
+    this.records = const [],
   });
 
   final BuildPlan plan;
   final List<HardwareSpec> library;
   final String? heroPrefix;
+  final List<CustomItem> records;
 
   @override
   State<RadarChartPage> createState() => _RadarChartPageState();
@@ -32,6 +37,7 @@ class _RadarChartPageState extends State<RadarChartPage>
   late final AnimationController _controller;
   late final CurvedAnimation _grow;
   late final RadarSummary _summary;
+  late final WorkloadReport _workloads;
   final _RadarLabelCache _labelCache = _RadarLabelCache();
   int _tab = 0;
 
@@ -45,6 +51,7 @@ class _RadarChartPageState extends State<RadarChartPage>
   void initState() {
     super.initState();
     _summary = computeRadarSummary(widget.plan, widget.library);
+    _workloads = describeWorkloads(widget.plan, widget.library, summary: _summary);
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1400),
@@ -173,6 +180,13 @@ class _RadarChartPageState extends State<RadarChartPage>
                       const SizedBox(height: 10),
                       _compatStatus(theme),
                     ],
+                    const SizedBox(height: 10),
+                    RadarWorkloads(
+                      report: _workloads,
+                      planId: widget.plan.id,
+                      records: widget.records,
+                      scenario: _tab == 1,
+                    ),
                     if (_visibleNotes.isNotEmpty) ...[
                       const SizedBox(height: 10),
                       _notesSection(theme, _visibleNotes),
